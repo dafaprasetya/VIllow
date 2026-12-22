@@ -1,0 +1,25 @@
+/target
+**/*.rs.bk
+
+
+# VIllow: local notes and files that are not part of the project
+CLAUDE.md
+.claude/
+/game-dir.txt
+/runtime-dir.txt
+/SCREENSHOT/
+/cpu-vars.txt
+/larp-vars.txt
+# Old LumeGX-era test scripts left in the working folder (kept on branch villow-1.0.9)
+/playrxme*.bat
+
+# VIllow launcher (launcher\build-launcher.bat): official artwork and other local assets stay out of git (only the
+# launcher icon is kept); the built exe, its settings and release packages
+/launcher/assets/*
+!/launcher/assets/logo-launcher.png
+/VIllow.exe
+/villow.ini
+/villow.env
+/dist/
+# A copy of the release package placed in the source folder (its data goes to ..\VIllow-data\villow)
+/Villow/
