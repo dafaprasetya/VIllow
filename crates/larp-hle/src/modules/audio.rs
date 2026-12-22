@@ -970,7 +970,7 @@ impl Xma {
         });
         slot.state.store(SLOT_ACTIVE, Ordering::Release);
         drop(voice);
-        wake_decoder();
+        wake_decoder_slot(index);
     }
 
     fn disable(&self, index: u32) {
@@ -1005,10 +1005,12 @@ impl Xma {
         );
     }
 
-    /// Moves the title's read block on, which frees output space.
-    fn advance_read(&self, index: u32, blocks: u32) {
+    /// Moves the title's read block on, which frees output space, without
+    /// touching the process-global decoder worker pool. False when there is
+    /// no such context (nothing was freed to announce).
+    fn advance_read_no_wake(&self, index: u32, blocks: u32) -> bool {
         let Some(context) = self.context(index) else {
-            return;
+            return false;
         };
         // Only short context snapshots/updates share this lock. The
         // decoder never holds it over decoding or copying output samples.
@@ -1024,20 +1026,39 @@ impl Xma {
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
         drop(taken);
-        wake_decoder();
+        true
+    }
+
+    /// Moves the title's read block on, which frees output space.
+    fn advance_read(&self, index: u32, blocks: u32) {
+        if self.advance_read_no_wake(index, blocks) {
+            wake_decoder_slot(index);
+        }
     }
 
     /// Fill enabled contexts one block per round, releasing the voice's
     /// lock between blocks. Reuse the worker's list between passes.
+    #[cfg(test)]
     fn pump(&self, busy: &mut Vec<u32>) {
+        self.pump_partition(busy, 0, 1);
+    }
+
+    /// Fill the enabled contexts belonging to `worker_id` out of `workers`
+    /// (`index % workers == worker_id`), releasing each voice's lock between
+    /// blocks so concurrent workers never contend on the same slot. True
+    /// when there was at least one enabled slot: the worker then keeps
+    /// waking every two milliseconds, since a context can be filled by the
+    /// title writing into a ring it just created without a wake.
+    fn pump_partition(&self, busy: &mut Vec<u32>, worker_id: usize, workers: usize) -> bool {
         if self.array == 0 {
-            return;
+            return false;
         }
         let start = Instant::now();
         busy.clear();
-        busy.extend((0..self.slots.len() as u32).filter(|&i| {
-            self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE
+        busy.extend((worker_id..self.slots.len()).step_by(workers).filter_map(|i| {
+            (self.slots[i].state.load(Ordering::Acquire) != SLOT_INACTIVE).then_some(i as u32)
         }));
+        let has_non_inactive_slots = !busy.is_empty();
         let mut active = 0;
         let mut first = true;
         while !busy.is_empty() {
@@ -1077,6 +1098,7 @@ impl Xma {
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+        has_non_inactive_slots
     }
 }
 
@@ -1427,77 +1449,308 @@ fn voice_log(xma: &Xma) {
     }
 }
 
-/// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from. The thread runs at
-/// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal), above the GPU's
-/// helper and submission threads, which run below normal
+/// Starts the decoder workers on the first enabled voice, and has them
+/// fill rings now: a voice just enabled or read from. Production
+/// defaults to one worker until a representative 1-vs-2 benchmark
+/// justifies more; `LARP_XMA_WORKERS=1|2` is read once at the first
+/// voice. With two workers, contexts are partitioned by slot index
+/// (`index % workers`) and each slot has a single owner.
+///
+/// Workers run at `LARP_XMA_PRIORITY=<-2..2>` (not given: MMCSS
+/// `"Pro Audio"` + `AVRT_PRIORITY_HIGH`, falling back to `ABOVE_NORMAL`
+/// if registration fails), above the GPU's helper and submission
+/// threads, which run below normal
 /// (`LARP_PIPELINE_HOLD_PRIORITY=normal` raises the compilation workers to
 /// normal only while the game is held at its menu). On a CPU of 8 cores
 /// their ten-odd threads once starved the decoder: a voice's output ring
 /// ran dry under a submission's load and the audio lagged and stuttered
-/// (#1970). A user of many cores who rather keeps the decoder out of the
-/// way of everything sets 0. If the thread does not start, the log says so
-/// and there is nothing to wake.
-fn wake_decoder() {
-    static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
-    static PARKED: AtomicBool = AtomicBool::new(false);
-    static DIRTY: AtomicBool = AtomicBool::new(false);
-    let Some(thread) = DECODER.get_or_init(|| {
-        let priority = std::env::var("LARP_XMA_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
-        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
-        decoder_thread(std::thread::Builder::new()
-            .name("larp XMA decoder".into())
-            .spawn(move || {
-                #[cfg(windows)]
-                if priority != 0 {
-                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                }
-                // Denormals flushed to zero, as the title's own threads (`placement`).
-                super::placement::console_float_mode();
-                let mut busy = Vec::new();
-                loop {
-                    DIRTY.store(false, Ordering::SeqCst);
-                    #[cfg(feature = "diagnostics")]
-                    voice_log(&xma());
-                    xma().pump(&mut busy);
-                    if DIRTY.load(Ordering::Acquire) {
-                        continue;
+/// (#1970). `LARP_SOUND_THREADS=0` keeps the decoder out of the way of
+/// everything. If no worker starts, the log says so and there is nothing
+/// to wake.
+fn wake_decoder_impl(slot_index: Option<usize>) {
+    static DECODERS: OnceLock<Vec<(usize, std::thread::Thread)>> = OnceLock::new();
+    static ACTIVE_WORKERS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(1);
+    static WORKERS_READY: AtomicBool = AtomicBool::new(false);
+    static WAKE: WorkerWake = WorkerWake::new();
+    let threads = DECODERS.get_or_init(|| {
+        let priority = xma_priority(
+            std::env::var_os("LARP_XMA_PRIORITY").as_deref(),
+            sound_threads(),
+            |value| {
+                tracing::warn!(
+                    ?value,
+                    "LARP_XMA_PRIORITY: invalid integer, using priority 1 without MMCSS. \
+                     Use -2 to 2 or unset the variable (said once)"
+                );
+            },
+        );
+        let default_workers = if cfg!(test) { XMA_WORKERS } else { 1 };
+        let worker_limit = xma_worker_count(
+            std::env::var_os("LARP_XMA_WORKERS").as_deref(),
+            default_workers,
+        );
+        let (spawned, total) = spawn_xma_workers_with(worker_limit, |worker_id| {
+            let res = std::thread::Builder::new()
+                .name(format!("larp XMA decoder {worker_id}"))
+                .spawn(move || {
+                    super::placement::console_float_mode();
+                    #[cfg(windows)]
+                    let _registration = mmcss::decoder(priority);
+                    while !WORKERS_READY.load(Ordering::Acquire) {
+                        std::thread::park();
                     }
-                    PARKED.store(true, Ordering::SeqCst);
-                    if !DIRTY.load(Ordering::SeqCst) {
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                    // Pair with the count release, including partial spawn
+                    // success.
+                    let workers = ACTIVE_WORKERS.load(Ordering::Acquire).max(1);
+                    let mut busy = Vec::new();
+                    loop {
+                        let _ = WAKE.take_dirty(worker_id);
+                        #[cfg(feature = "diagnostics")]
+                        if worker_id == 0 {
+                            voice_log(&xma());
+                        }
+                        let has_active_slots = xma().pump_partition(&mut busy, worker_id, workers);
+                        // Active/drained contexts can receive refills through
+                        // title words.
+                        let timeout = has_active_slots
+                            .then_some(std::time::Duration::from_millis(2));
+                        WAKE.park_if_clean(worker_id, timeout);
                     }
-                    PARKED.store(false, Ordering::Release);
-                }
-            }))
-    }) else {
+                });
+            decoder_thread_handle(res)
+        });
+        // Publish the final partition count before releasing the workers'
+        // ready gate.
+        ACTIVE_WORKERS.store(total.max(1), Ordering::Release);
+        WORKERS_READY.store(true, Ordering::Release);
+        for (_, thread) in &spawned {
+            thread.unpark();
+        }
+        if total == 0 {
+            tracing::error!("XMA decoder: no worker thread started; XMA voices stay silent");
+        }
+        tracing::info!(
+            ?priority,
+            workers = total,
+            "XMA decoder: threads (LARP_XMA_PRIORITY, LARP_XMA_WORKERS)"
+        );
+        spawned
+    });
+    if threads.is_empty() {
         return;
-    };
-    DIRTY.store(true, Ordering::SeqCst);
-    if PARKED.load(Ordering::SeqCst) && PARKED.swap(false, Ordering::AcqRel) {
-        thread.unpark();
+    }
+    WAKE.wake_target(threads, slot_index);
+}
+
+/// Wakes the worker that owns `slot_index` for the freed output block,
+/// every worker when it is none. From larpcity `a5bb04c`, GPL-3.0-or-later.
+fn wake_decoder_slot(slot_index: u32) {
+    wake_decoder_impl(Some(slot_index as usize));
+}
+
+// What the decoder thread that started, if any, is the join handle of, so
+/// the spawn helper can take its thread.
+fn decoder_thread_handle<T>(
+    spawned: std::io::Result<std::thread::JoinHandle<T>>,
+) -> Result<(std::thread::Thread, std::thread::JoinHandle<T>), std::io::Error> {
+    match spawned {
+        Ok(handle) => {
+            let thread = handle.thread().clone();
+            Ok((thread, handle))
+        }
+        Err(error) => {
+            tracing::error!(%error, "XMA decoder thread did not start: XMA voices stay silent");
+            Err(error)
+        }
     }
 }
 
-/// The decoder thread `spawned`, if it started. One that did not start is
-/// logged, and nothing takes its place: it used to be the calling thread,
-/// which never decodes, so every XMA voice stayed silent without a word.
-fn decoder_thread<T>(
-    spawned: std::io::Result<std::thread::JoinHandle<T>>,
-) -> Option<std::thread::Thread> {
-    match spawned {
-        Ok(handle) => Some(handle.thread().clone()),
-        Err(error) => {
-            tracing::error!(%error, "XMA decoder thread did not start: XMA voices stay silent");
-            None
+#[cfg(windows)]
+mod mmcss {
+    use super::{OnceLock, XmaPriority};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{
+        AVRT_PRIORITY, AVRT_PRIORITY_HIGH, GetCurrentThread, SetThreadPriority,
+        THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    use windows_sys::core::BOOL;
+
+    type Register = unsafe extern "system" fn(*const u16, *mut u32) -> HANDLE;
+    type Revert = unsafe extern "system" fn(HANDLE) -> BOOL;
+    type SetPriority = unsafe extern "system" fn(HANDLE, AVRT_PRIORITY) -> BOOL;
+
+    struct Avrt {
+        register: Register,
+        revert: Revert,
+        priority: SetPriority,
+    }
+
+    impl Avrt {
+        fn load() -> Option<Self> {
+            use windows_sys::Win32::System::LibraryLoader::{
+                GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+            };
+            // SAFETY: the System32 module stays loaded for the process lifetime, including
+            // TLS teardown. Each named export has the corresponding avrt.h system ABI.
+            unsafe {
+                let module = LoadLibraryExW(
+                    windows_sys::w!("avrt.dll"),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
+                if module.is_null() {
+                    return None;
+                }
+                let register = GetProcAddress(module, c"AvSetMmThreadCharacteristicsW".as_ptr().cast())?;
+                let revert =
+                    GetProcAddress(module, c"AvRevertMmThreadCharacteristics".as_ptr().cast())?;
+                let priority = GetProcAddress(module, c"AvSetMmThreadPriority".as_ptr().cast())?;
+                Some(Self {
+                    register: std::mem::transmute::<_, Register>(register),
+                    revert: std::mem::transmute::<_, Revert>(revert),
+                    priority: std::mem::transmute::<_, SetPriority>(priority),
+                })
+            }
+        }
+
+        fn join(&'static self) -> Option<Registration> {
+            let mut index = 0;
+            // SAFETY: w! supplies terminated UTF-16 and the first task index is writable and zero.
+            let handle = unsafe { (self.register)(windows_sys::w!("Pro Audio"), &mut index) };
+            if handle.is_null() {
+                return None;
+            }
+            Some(Registration { handle, api: self })
         }
     }
+
+    /// The raw HANDLE makes the guard !Send and !Sync. Only the joining thread can revert it.
+    #[must_use]
+    pub(super) struct Registration {
+        handle: HANDLE,
+        api: &'static Avrt,
+    }
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            // SAFETY: join gave this thread sole ownership of a non-null task handle.
+            unsafe { (self.api.revert)(self.handle) };
+        }
+    }
+
+    fn sound_class() -> Option<Registration> {
+        static API: OnceLock<Option<Avrt>> = OnceLock::new();
+        API.get_or_init(Avrt::load).as_ref()?.join()
+    }
+
+    fn apply_priority(
+        priority: XmaPriority,
+        register: impl FnOnce() -> Option<Registration>,
+        set_base: impl FnOnce(i32),
+    ) -> Option<Registration> {
+        let offset = match priority {
+            XmaPriority::ProAudio => {
+                if let Some(guard) = register() {
+                    // SAFETY: the live registration belongs to this decoder thread.
+                    let high = unsafe { (guard.api.priority)(guard.handle, AVRT_PRIORITY_HIGH) } != 0;
+                    // If the boost is refused, keep the task's default relative priority.
+                    tracing::info!(high, "XMA decoder: joined Pro Audio");
+                    return Some(guard);
+                }
+                THREAD_PRIORITY_ABOVE_NORMAL
+            }
+            XmaPriority::Offset(offset) => offset,
+        };
+        if offset != 0 {
+            set_base(offset);
+        }
+        None
+    }
+
+    /// Keep the returned registration for the lifetime of the decoder loop.
+    pub(super) fn decoder(priority: XmaPriority) -> Option<Registration> {
+        apply_priority(priority, sound_class, |offset| {
+            // SAFETY: the pseudo-handle refers to this thread and the offset is in -2..=2.
+            let set = unsafe { SetThreadPriority(GetCurrentThread(), offset) } != 0;
+            tracing::info!(offset, set, "XMA decoder: base priority");
+        })
+    }
+}
+
+/// Where the decoder runs its threads: the MMCSS `"Pro Audio"` task with
+/// the high relative priority, or a plain thread priority offset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum XmaPriority {
+    ProAudio,
+    Offset(i32),
+}
+
+/// Whether the audio threads join MMCSS (`LARP_SOUND_THREADS`, on unless
+/// `0` or `off`).
+fn parse_sound_threads(raw: Option<&str>) -> bool {
+    match raw.map(larp_core::switch::unquoted) {
+        None => true,
+        Some(value) => value != "0" && !value.eq_ignore_ascii_case("off"),
+    }
+}
+
+fn sound_threads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var_os("LARP_SOUND_THREADS");
+        let on = parse_sound_threads(raw.as_deref().and_then(|v| v.to_str()));
+        tracing::info!(on, "audio: MMCSS Pro Audio sound threads (LARP_SOUND_THREADS)");
+        on
+    })
+}
+
+fn xma_priority(
+    raw: Option<&std::ffi::OsStr>,
+    sound_threads_on: bool,
+    warn_invalid: impl FnOnce(&std::ffi::OsStr),
+) -> XmaPriority {
+    match raw {
+        None if sound_threads_on => XmaPriority::ProAudio,
+        None => XmaPriority::Offset(1),
+        Some(value) => match value.to_str().and_then(|s| s.trim().parse::<i32>().ok()) {
+            Some(offset) => XmaPriority::Offset(offset.clamp(-2, 2)),
+            None => {
+                warn_invalid(value);
+                XmaPriority::Offset(1)
+            }
+        },
+    }
+}
+
+/// Starts the decoder workers and returns them and how many there are.
+fn spawn_xma_workers_with<T>(
+    worker_limit: usize,
+    mut spawn: impl FnMut(usize) -> Result<(std::thread::Thread, T), std::io::Error>,
+) -> (Vec<(usize, std::thread::Thread)>, usize) {
+    let worker_limit = worker_limit.clamp(1, XMA_WORKERS);
+    let mut ok_mask = [false; XMA_WORKERS];
+    let mut handles: Vec<Option<(std::thread::Thread, T)>> = Vec::with_capacity(worker_limit);
+    for attempt in 0..worker_limit {
+        let worker_id = handles.iter().filter(|h| h.is_some()).count();
+        match spawn(worker_id) {
+            Ok((thread, handle)) => {
+                ok_mask[attempt] = true;
+                handles.push(Some((thread, handle)));
+            }
+            Err(error) => {
+                tracing::warn!(attempt, error = %error, "XMA decoder: worker failed to spawn");
+                handles.push(None);
+            }
+        }
+    }
+    let plan = xma_worker_slots(&ok_mask[..worker_limit]);
+    let total = plan.len();
+    let mut out = Vec::with_capacity(total);
+    for ((thread, _), (worker_id, _)) in handles.into_iter().flatten().zip(plan) {
+        out.push((worker_id, thread));
+    }
+    (out, total)
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -1786,7 +2039,100 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use super::*;
+
+    #[test]
+    fn the_worker_count_reads_one_or_two_and_keeps_the_default() {
+        use std::ffi::OsStr;
+        assert_eq!(xma_worker_count(Some(OsStr::new("1")), 1), 1);
+        assert_eq!(xma_worker_count(Some(OsStr::new("2")), 1), 2);
+        assert_eq!(xma_worker_count(Some(OsStr::new("0")), 1), 1);
+        assert_eq!(xma_worker_count(Some(OsStr::new("0")), 2), 2);
+        assert_eq!(xma_worker_count(None, 1), 1);
+        assert_eq!(xma_worker_count(None, 2), 2);
+        assert_eq!(xma_worker_count(Some(OsStr::new("3")), 1), 1);
+        assert_eq!(xma_worker_count(Some(OsStr::new("on")), 1), 1);
+    }
+
+    #[test]
+    fn the_partition_gives_each_worker_every_kth_slot() {
+        // Two workers interleave the slots: 0, 2, 4 and 1, 3, 5.
+        assert_eq!(xma_worker_slots(&[true, true]), vec![(0, 0), (1, 1)]);
+        // One worker takes every slot.
+        assert_eq!(xma_worker_slots(&[true, false]), vec![(0, 0)]);
+        // A worker that did not start is left out; the started ones are
+        // numbered from zero again, so one worker still takes every slot.
+        assert_eq!(xma_worker_slots(&[false, true]), vec![(0, 0)]);
+        // None started: there is nothing to partition.
+        assert!(xma_worker_slots(&[false, false]).is_empty());
+        assert_eq!(xma_worker_slots(&[true, true, false]), vec![(0, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn a_slot_goes_to_the_worker_whose_id_is_the_slot_mod_the_workers() {
+        assert_eq!(worker_of(0, 2), 0);
+        assert_eq!(worker_of(1, 2), 1);
+        assert_eq!(worker_of(2, 2), 0);
+        assert_eq!(worker_of(5, 2), 1);
+        assert_eq!(worker_of(4, 1), 0);
+    }
+
+    #[test]
+    fn the_sound_threads_switch_is_on_unless_zero_or_off() {
+        assert!(parse_sound_threads(None));
+        assert!(parse_sound_threads(Some("1")));
+        assert!(parse_sound_threads(Some("on")));
+        assert!(parse_sound_threads(Some("true")));
+        assert!(!parse_sound_threads(Some("0")));
+        assert!(!parse_sound_threads(Some("off")));
+        assert!(!parse_sound_threads(Some(" OFF ")));
+        assert!(parse_sound_threads(Some("2")));
+    }
+
+    #[test]
+    fn the_priority_is_pro_audio_with_threads_and_an_offset_after() {
+        let warn = |value: &std::ffi::OsStr| value.to_owned();
+        let seen = std::sync::Mutex::new(Vec::new());
+        let priority = xma_priority(
+            None,
+            true,
+            |value| seen.lock().unwrap_or_else(|e| e.into_inner()).push(warn(value)),
+        );
+        assert!(matches!(priority, XmaPriority::ProAudio));
+        assert!(seen.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        let priority = xma_priority(None, false, |_| {});
+        assert!(matches!(priority, XmaPriority::Offset(1)));
+
+        let priority = xma_priority(Some(OsStr::new("-2")), false, |_| {});
+        assert!(matches!(priority, XmaPriority::Offset(-2)));
+        let priority = xma_priority(Some(OsStr::new("9")), false, |_| {});
+        assert!(matches!(priority, XmaPriority::Offset(2)));
+        let priority = xma_priority(Some(OsStr::new("x")), false, |_| {});
+        assert!(matches!(priority, XmaPriority::Offset(1)));
+        let warned = std::sync::Mutex::new(Vec::new());
+        let priority = xma_priority(Some(OsStr::new("x")), false, |value| {
+            warned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(value.to_owned());
+        });
+        assert!(matches!(priority, XmaPriority::Offset(1)));
+        assert_eq!(
+            warned.lock().unwrap_or_else(|e| e.into_inner())[..],
+            ["x"]
+        );
+    }
+
+    #[test]
+    fn an_unstarted_worker_leaves_a_plan_of_the_started_ones() {
+        // The plan is by started workers, in their order: a failure at the
+        // first attempt still gives the second worker id 0, so the slots it
+        // takes are the same as if only one worker had been asked for.
+        assert_eq!(xma_worker_slots(&[false, true]), vec![(0, 0)]);
+        assert_eq!(xma_worker_slots(&[true, false]), vec![(0, 0)]);
+    }
 
     #[test]
     fn heap_range_check_rejects_overflow_and_out_of_bounds() {
@@ -2798,10 +3144,11 @@ mod tests {
     fn a_decoder_thread_that_does_not_start_is_not_the_caller() {
         let failed: std::io::Result<std::thread::JoinHandle<()>> =
             Err(std::io::Error::other("injected spawn failure"));
-        assert!(decoder_thread(failed).is_none());
+        assert!(decoder_thread_handle(failed).is_err());
         let handle = std::thread::Builder::new().spawn(|| {}).unwrap();
         let id = handle.thread().id();
-        let started = decoder_thread(Ok(handle)).expect("a started thread is the decoder");
+        let (started, _handle) =
+            decoder_thread_handle(Ok(handle)).expect("a started thread is the decoder");
         assert_eq!(started.id(), id);
         assert_ne!(started.id(), std::thread::current().id());
     }
@@ -2921,5 +3268,239 @@ mod abi {
     fn layouts_match_the_console() {
         assert_layout!(ShapeContexts, 96, { counts: 0, arrays: 24, apu: 72 });
         assert_layout!(Message, 28, { kind: 0, dropped: 4, usec: 8, data: 12 });
+    }
+}
+
+// From larpcity `a5bb04c` (GPL-3.0-or-later): the XMA decoder runs two
+// workers, each taking the slots whose index is its own (`index % workers`),
+// so a busy scene's decode overlaps on a second core. Production keeps one
+// worker until a 1-vs-2 run shows a net win; the partition itself is
+// always used (one worker then takes every slot), and it is what the
+// tests drive. The wake is the larpcity one too: per-worker flags on
+// separate cache lines, a park-time pair of loads, a claimed unpark token.
+// `LARP_XMA_WORKERS` (1 or 2) picks the count, read once at the first
+// voice, like the decode-ahead and refill tuning.
+
+/// The most workers a slot partitioner supports.
+const XMA_WORKERS: usize = 2;
+
+/// How many workers to start: `LARP_XMA_WORKERS`, clamped to 1 to 2.
+/// `None`, `0` or any other value means `default` (which is 1 in
+/// production and 2 under `cargo test`, where the tests need the
+/// partition).
+fn xma_worker_count(value: Option<&std::ffi::OsStr>, default: usize) -> usize {
+    let default = default.clamp(1, XMA_WORKERS);
+    match value.and_then(|v| v.to_str()).and_then(|v| v.parse::<usize>().ok()) {
+        None => default,
+        Some(1) => 1,
+        Some(2) => 2,
+        _ => {
+            tracing::warn!(
+                ?value,
+                default,
+                "LARP_XMA_WORKERS must be 1 or 2; using the safe default"
+            );
+            default
+        }
+    }
+}
+
+/// The partition a set of started workers takes: worker `i` owns the slots
+/// `i, i + workers, ...`; a worker that did not start leaves the plan
+/// shorter, and with none started it is empty.
+fn xma_worker_slots(spawned_ok: &[bool]) -> Vec<(usize, usize)> {
+    let total = spawned_ok.iter().filter(|&&ok| ok).count();
+    if total == 0 {
+        return Vec::new();
+    }
+    // A started worker takes the next free id, in order, so the partition
+    // matches the ones the spawn loop tried to start.
+    let mut ids = Vec::with_capacity(total);
+    for &ok in spawned_ok {
+        if ok {
+            ids.push(ids.len());
+        }
+    }
+    ids.into_iter().map(|id| (id, id)).collect()
+}
+
+/// Which slot a worker owns a slot index in: the index modulo the worker
+/// count, so the workers interleave the slots instead of one taking the
+/// first half and the other the second.
+#[inline]
+fn worker_of(slot_index: usize, workers: usize) -> usize {
+    slot_index % workers
+}
+
+/// Keeps each worker's frequently written flags off the other's cache line.
+#[repr(align(64))]
+struct WakeFlags {
+    parked: AtomicBool,
+    dirty: AtomicBool,
+}
+
+/// The atomic operations the production path and its Loom model share.
+trait WakeAtomic {
+    fn load_acquire(&self) -> bool;
+    fn load_seq_cst(&self) -> bool;
+    fn store_release(&self, value: bool);
+    fn store_seq_cst(&self, value: bool);
+    fn swap_acq_rel(&self, value: bool) -> bool;
+    fn fence_seq_cst();
+}
+
+impl WakeAtomic for AtomicBool {
+    #[inline]
+    fn load_acquire(&self) -> bool {
+        self.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn load_seq_cst(&self) -> bool {
+        self.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    fn store_release(&self, value: bool) {
+        self.store(value, Ordering::Release)
+    }
+
+    #[inline]
+    fn store_seq_cst(&self, value: bool) {
+        self.store(value, Ordering::SeqCst)
+    }
+
+    #[inline]
+    fn swap_acq_rel(&self, value: bool) -> bool {
+        self.swap(value, Ordering::AcqRel)
+    }
+
+    #[inline]
+    fn fence_seq_cst() {
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+impl WakeAtomic for loom::sync::atomic::AtomicBool {
+    #[inline]
+    fn load_acquire(&self) -> bool {
+        self.load(loom::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn load_seq_cst(&self) -> bool {
+        self.load(loom::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[inline]
+    fn store_release(&self, value: bool) {
+        self.store(value, loom::sync::atomic::Ordering::Release)
+    }
+
+    #[inline]
+    fn store_seq_cst(&self, value: bool) {
+        self.store(value, loom::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[inline]
+    fn swap_acq_rel(&self, value: bool) -> bool {
+        self.swap(value, loom::sync::atomic::Ordering::AcqRel)
+    }
+
+    #[inline]
+    fn fence_seq_cst() {
+        loom::sync::atomic::fence(Ordering::SeqCst)
+    }
+}
+
+/// A worker parks only when its own dirty flag is clear; the waker stores
+/// it and pairs it with the worker's fence, so a woken worker never misses
+/// the notification and a parked one never misses a wake. The park and the
+/// unpark are claimed once, so two wakers before the worker actually parks
+/// cannot both unpark it.
+#[inline]
+fn park_if_clean_protocol<A: WakeAtomic>(parked: &A, dirty: &A, park: impl FnOnce()) {
+    // Acquire pairs with wake_target_protocol's dirty publication.
+    if dirty.load_acquire() {
+        return;
+    }
+    parked.store_seq_cst(true);
+    // Paired with the waker's SeqCst fence: both threads cannot miss the
+    // other's flag and leave a worker asleep after a notification.
+    A::fence_seq_cst();
+    if !dirty.load_seq_cst() {
+        park();
+    }
+    // Publishes the end of parking to the waker's acquire load.
+    parked.store_release(false);
+}
+
+#[inline]
+fn wake_target_protocol<A: WakeAtomic>(parked: &A, dirty: &A, unpark: impl FnOnce()) {
+    dirty.store_seq_cst(true);
+    // Paired with the worker's SeqCst fence above.
+    A::fence_seq_cst();
+    if parked.load_seq_cst() && parked.swap_acq_rel(false) {
+        // Claim the parked state once; an unpark token covers a race before
+        // park().
+        unpark();
+    }
+}
+
+/// The wake state of each worker: which are parked, which have been woken
+/// and not yet pumped. One array per worker, kept apart so independent
+/// workers do not share a cache line.
+struct WorkerWake {
+    flags: [WakeFlags; XMA_WORKERS],
+}
+
+impl WorkerWake {
+    const fn new() -> Self {
+        Self {
+            flags: [const {
+                WakeFlags {
+                    parked: AtomicBool::new(false),
+                    dirty: AtomicBool::new(false),
+                }
+            }; XMA_WORKERS],
+        }
+    }
+
+    /// Consume this worker's woken flag before it pumps its partition, so
+    /// the work is not done twice by a wake that arrived during it.
+    fn take_dirty(&self, worker_id: usize) -> bool {
+        self.flags[worker_id].dirty.swap(false, Ordering::SeqCst)
+    }
+
+    /// Park while there is no work for this worker, up to `timeout` so a
+    /// slot that appears without a wake (the title writing into a ring it
+    /// just created) still shows in its time.
+    fn park_if_clean(&self, worker_id: usize, timeout: Option<std::time::Duration>) {
+        let flags = &self.flags[worker_id];
+        park_if_clean_protocol(&flags.parked, &flags.dirty, || {
+            if let Some(timeout) = timeout {
+                std::thread::park_timeout(timeout);
+            } else {
+                std::thread::park();
+            }
+        });
+    }
+
+    /// Wake the worker owning `slot_index`, or every worker when it is none
+    /// (a ring or a context that is not a slot's).
+    fn wake_target(&self, threads: &[(usize, std::thread::Thread)], slot_index: Option<usize>) {
+        let wake_one = |(worker_id, thread): &(usize, std::thread::Thread)| {
+            let flags = &self.flags[*worker_id];
+            wake_target_protocol(&flags.parked, &flags.dirty, || thread.unpark());
+        };
+        match slot_index {
+            Some(slot) if threads.len() > 0 => wake_one(&threads[worker_of(slot, threads.len())]),
+            _ => {
+                for entry in threads {
+                    wake_one(entry);
+                }
+            }
+        }
     }
 }

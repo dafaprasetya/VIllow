@@ -192,3 +192,12 @@ mod tests {
         assert_eq!(word_in("LARP_TEST", Some(OsStr::new("fast")), &[]), None);
     }
 }
+
+/// Strips one pair of surrounding quotes and trims: `unquoted("\"on\"") == "on"`.
+pub fn unquoted(text: &str) -> &str {
+    let value = text.trim();
+    value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .map_or(value, str::trim)
+}

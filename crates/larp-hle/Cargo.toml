@@ -64,3 +64,6 @@ aftermath = ["larp-gpu/aftermath"]
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+loom = "0.7"
