@@ -490,7 +490,7 @@ mod sampler {
             }
             // VIllow: the panel's title row names the build ("VIllow", with the larp base it runs on).
             let mut rows = vec![
-                Row { band: Band::Title, spans: vec![span(0, "VIllow", Tone::Rgb(VILLOW)), right("Larp-Navi", Tone::Dim)] },
+                Row { band: Band::Title, spans: vec![span(0, "VIllow", Tone::Rgb(VILLOW))] },
                 Row { band: Band::Head, spans: head },
             ];
             // The frames' times, a bar each, the top of the graph the

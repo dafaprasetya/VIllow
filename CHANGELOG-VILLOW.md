@@ -10,6 +10,23 @@ Why this base (20/12/2026, same save and route, frame generation 2x): in the den
 Larp-Navi v16.7 ran 15.8 fps against 12.4 for VIllow on LumeGX 1.0.9-beta1, rendering 1080p natively (FSR Native AA)
 with the card about 94% busy, while LumeGX at 1280x720 left the card about 63% busy and the processor bound.
 
+## 24/12/2026: VIllow 1.1.1
+- **Frame generation starts anew after a fast camera turn or a cut** (`dlssfg::turned_far`, `LARP_FG_TURN_RESET`,
+  percent of the picture's width a frame, 1 to 50, default 8, `0` off): at ~12 fps a fast turn moved the whole
+  picture by a tenth of its width or more each frame, and FSR's interpolation showed both frames see-through and broken
+  where the turn uncovered what neither frame saw (player's video 24/12). Past the limit, or with the camera moved over
+  10 m, the generator is reset, and FSR (`FrameIndexSinceLastReset() == 0`) and DLSS show the title's own picture
+  there. Counted on the `frame generation shown:` line. Unit tests for the turn rule and the variable.
+- **Only VIllow is named in game**: the F9 panel's title row drops "Larp-Navi"; the F10 menu's texts in every
+  language say VIllow where they said larp (`larp.exe` and `LARP_*` stay), and the F10 settings export is headed
+  "VIllow settings export". Credits stay in README, CREDITS.md and the code.
+- **Locales**: the "Lossless Scaling" choice and status keys are in every language and in sorted order (the 23/12
+  commit had them in English only, out of order; `larp-core` i18n test).
+- **Launcher**: the recommended reset also returns the game's frame-rate cap to its own (30); a 24/12 session had 60
+  set. Measured over 20 minutes with the launcher (no `villow.env` locks): 19.2 / 17.1 / 15.9 / 14.5 / 13.9 / 13.3 fps
+  (1.5–3.5k / 3.5–4.5k / 4.5–5.5k / 5.5–7k / 7–9k / 9–12k draws), as fast as the `play-uji.bat` session.
+- Package: the public launcher is built without the official artwork (`VILLOW_NO_ARTWORK`).
+
 ## 23/12/2026 (evening): frame generation fixes actually used, ghost fade, processor ports, Mods
 - **FSR 3.1 frame generation fixes were never used in this tree** (`fsrfg::Context::make`): the car, car-shadow and
   edge passes (`fgcar`) were built but the hook that swaps them in while AMD's context is made was never called, so

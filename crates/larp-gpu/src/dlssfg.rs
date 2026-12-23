@@ -1535,6 +1535,81 @@ fn frame_reset(generator: Generator, history: &mut DlssHistory, now: Instant, an
     })
 }
 
+/// VIllow: between two of the title's frames far apart in view there is no picture the generator can make from
+/// them. At ~12 fps a fast camera turn moves the whole picture by a tenth of its width or more each frame, and FSR's
+/// interpolation shows both frames see-through, broken where the turn uncovers what neither frame saw (SCREENSHOT
+/// 24-12). Such a frame starts the generation anew: FSR (`FrameIndexSinceLastReset() == 0`) and DLSS then show the
+/// title's own picture there instead of a broken one. `LARP_FG_TURN_RESET`: the turn per frame, in percent of the
+/// picture's width, past which (1 to 50, default 8; `0` off). A camera moved more than 10 m in one frame is a cut
+/// and starts anew too.
+fn turn_reset_share() -> Option<f64> {
+    static SHARE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| turn_share_from(std::env::var("LARP_FG_TURN_RESET").ok().as_deref()))
+}
+
+fn turn_share_from(value: Option<&str>) -> Option<f64> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Some(0.08),
+        Some(v) => match v.parse::<u32>() {
+            Ok(0) => None,
+            Ok(n @ 1..=50) => Some(f64::from(n) / 100.0),
+            _ => Some(0.08),
+        },
+    }
+}
+
+/// The camera turned past [`turn_reset_share`] of the picture's width, or moved more than 10 m, from `earlier` to
+/// `now`.
+fn turned_far(earlier: &View, now: &View) -> bool {
+    let Some(share) = turn_reset_share() else { return false };
+    turned_past(earlier, now, share)
+}
+
+fn turned_past(earlier: &View, now: &View, share: f64) -> bool {
+    const CUT_METRES: f64 = 10.0;
+    let row = |v: &View, i: usize| [v.to_world[i][0], v.to_world[i][1], v.to_world[i][2]];
+    let (a, b) = (row(earlier, 2), row(now, 2));
+    let cos = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).clamp(-1.0, 1.0);
+    let width = 2.0 * ((f64::from(now.fov) / 2.0).tan() * f64::from(now.aspect)).atan();
+    let (p, q) = (row(earlier, 3), row(now, 3));
+    let moved = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt();
+    cos.acos() > share * width || moved > CUT_METRES
+}
+
+/// Generations started anew by [`turned_far`], for the `frame generation shown:` line.
+static TURN_RESETS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod turn_reset_tests {
+    use super::*;
+
+    fn view(yaw_degrees: f64, at: [f64; 3]) -> View {
+        let (s, c) = yaw_degrees.to_radians().sin_cos();
+        let to_world = [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [at[0], at[1], at[2], 1.0]];
+        let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        View { to_world, from_world: id, to_clip: id, from_clip: id, near: 0.1, far: 1000.0, fov: 50f32.to_radians(), aspect: 16.0 / 9.0 }
+    }
+
+    #[test]
+    fn a_fast_turn_or_a_cut_starts_anew_and_running_does_not() {
+        // 50 degrees vertical at 16:9 is about 79 degrees wide: 8% is about 6.3 degrees a frame.
+        let still = view(0.0, [0.0; 3]);
+        assert!(!turned_past(&still, &view(3.0, [0.0, 0.0, 2.5]), 0.08), "a run with a slow turn");
+        assert!(turned_past(&still, &view(10.0, [0.0; 3]), 0.08), "a fast turn");
+        assert!(turned_past(&still, &view(0.0, [30.0, 0.0, 0.0]), 0.08), "a cut");
+        assert!(!turned_past(&still, &view(10.0, [0.0; 3]), 0.20), "under a higher limit");
+    }
+
+    #[test]
+    fn the_turn_limit_takes_one_to_fifty_percent_zero_off_else_eight() {
+        assert_eq!(turn_share_from(None), Some(0.08));
+        assert_eq!(turn_share_from(Some("0")), None);
+        assert_eq!(turn_share_from(Some("12")), Some(0.12));
+        assert_eq!(turn_share_from(Some("90")), Some(0.08));
+        assert_eq!(turn_share_from(Some("x")), Some(0.08));
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct DlssHistory {
     previous: Option<Instant>,
@@ -2711,7 +2786,10 @@ pub(crate) fn present(
     // The cadence is kept only once this frame's generation succeeded.
     let mut dlss_history = p.dlss_history;
     let decision = frame_reset(generator, &mut dlss_history, now, anew);
-    let reset = decision.0;
+    // VIllow: also anew after a fast camera turn or a cut ([`turned_far`]).
+    let turned = !decision.0 && gap_resets(generator) && p.earlier.is_some_and(|e| turned_far(&e, &view));
+    TURN_RESETS.fetch_add(u64::from(turned), Relaxed);
+    let reset = decision.0 || turned;
     let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
     let mut made = None;
     // Why the generation failed, if it did.
@@ -3102,8 +3180,12 @@ impl ShownMeter {
         Some(format!(
             "frame generation shown: {shown:.1} pictures/s ({g} generated, {k} the title's, {} late and left out); \
              between shown pictures median {median:.1} ms, 95th percentile {p95:.1}, 99th {p99:.1}, longest {longest:.1}; \
-             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}",
-            self.skipped
+             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}{turns}",
+            self.skipped,
+            turns = match TURN_RESETS.swap(0, Relaxed) {
+                0 => String::new(),
+                n => format!("; {n} started anew after a fast camera turn or cut"),
+            },
         ))
     }
 }
