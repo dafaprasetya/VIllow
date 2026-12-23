@@ -15,7 +15,8 @@ with the card about 94% busy, while LumeGX at 1280x720 left the card about 63% b
   edge passes (`fgcar`) were built but the hook that swaps them in while AMD's context is made was never called, so
   every fix since 20/12 ran stock AMD passes. Now the context is made inside `fgcar::swap::creating`, and `play.log`
   says `FSR frame generation: VIllow passes swapped in (car .., edge .., ghost fade ..)`.
-- **Ghost and fast motion fade** (`patches/fsr3-fast-fade.patch`, `LARP_FG_FAST_FADE`, on; idea as in Lossless
+- **Ghost and fast motion fade** (`patches/fsr3-fast-fade.patch`, `LARP_FG_FAST_FADE`; **off by default since 24/12**:
+  in the player's A/B (`play-uji.bat F B`) the picture without it looked better, and it cost up to 0.5 fps; idea as in Lossless
   Scaling and AMD's own edge fade): where the two real frames disagree along a moving object's path (hands, legs,
   a passing car), the generated picture leans on the newer frame instead of showing both half-transparent; motion
   over 10% of the screen width a frame shows the newer frame. Still background keeps being interpolated.

@@ -35,18 +35,27 @@ pub(crate) fn shadow_on() -> bool {
     *ON.get_or_init(|| on() && switch("LARP_FG_CAR_SHADOW", "car fix's shadow"))
 }
 
-/// `LARP_FG_FAST_FADE` (VIllow, on by default; `0` off): pixels whose two real
+/// `LARP_FG_FAST_FADE` (VIllow, off by default since 24-12 — the player preferred
+/// the picture without it; `1` on): pixels whose two real
 /// frames disagree along the game's vector (a limb, a car moving past the
 /// background) lean to the current frame instead of a see-through double, and
 /// motion past 10% of the width a frame takes the current frame
 /// (`patches/fsr3-fast-fade.patch`).
 pub(crate) fn fast_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch("LARP_FG_FAST_FADE", "ghost and fast motion fade"))
+    *ON.get_or_init(|| switch_off_by_default("LARP_FG_FAST_FADE", "ghost and fast motion fade"))
 }
 
 pub(crate) fn wanted() -> swap::Wanted {
     swap::Wanted { car: on(), edge: edge_on(), fast: fast_on() }
+}
+
+/// Like [`switch`], but off unless the variable is `1`, `on`, `true` or `yes`.
+fn switch_off_by_default(variable: &str, what: &str) -> bool {
+    let on = std::env::var(variable)
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    tracing::info!("FSR frame generation {what}: {}", if on { "on" } else { "off" });
+    on
 }
 
 fn switch(variable: &str, what: &str) -> bool {

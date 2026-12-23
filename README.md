@@ -43,8 +43,8 @@ sesi main 29 menit (sebagian besar di kota sangat padat, 7.000–12.000 objek).
 
 Di layar (FG 2x) 21–24 gambar/detik di kota padat, 0 gambar telat dibuang. Sesi pagi 23-12 (sebelum perbaikan FG
 benar-benar aktif) di kelompok yang sama: 15,2 / 14,4 / 13,3 fps untuk 5.500–7.000 / 7.000–9.000 / 9.000–12.000;
-selisih −0,8 s.d. −1,4 fps belum terbukti penyebabnya (rute berbeda, atau biaya pass FG VIllow yang sekarang
-benar-benar jalan; uji `play-uji.bat F B` = tanpa fade baru). **Target 25 fps asli belum tercapai**: kartu 78–86%
+selisih −0,8 s.d. −1,4 fps bukan terutama dari fade: sesi 24-12 tanpa fade (`F B`, 18 menit) 18,9 / 17,6 / 15,7 /
+14,9 / 13,2 / 11,8 fps, dan menurut user lebih enak dilihat, jadi fade dimatikan secara default. **Target 25 fps asli belum tercapai**: kartu 78–86%
 sibuk, Ryzen 5 2600 yang membatasi.
 
 ### Yang ditambahkan dan diperbaiki VIllow (per 23-12-2026)
@@ -54,7 +54,8 @@ sibuk, Ryzen 5 2600 yang membatasi.
   (`fgcar`) sudah di-build sejak 20-12 tapi tidak pernah dipasang saat konteks FSR dibuat, jadi selama ini pass asli
   AMD yang jalan. `play.log` sekarang menulis `FSR frame generation: VIllow passes swapped in (car true, edge true,
   ghost fade true)`.
-- **Fade bayangan dan gerak cepat** (`LARP_FG_FAST_FADE`, default nyala; ide seperti Lossless Scaling): bagian yang
+- **Fade bayangan dan gerak cepat** (`LARP_FG_FAST_FADE=1`; **default mati sejak 24-12**: di uji A/B user gambar tanpa
+  fade lebih enak dilihat, dan fade memakan sampai 0,5 fps; ide seperti Lossless Scaling): bagian yang
   beda di dua frame asli sepanjang arah gerak (tangan, kaki, mobil lewat) diambil dari frame terbaru, bukan dua-duanya
   setengah transparan; gerak lebih dari 10% lebar layar per frame memakai frame terbaru. Latar diam tetap
   diinterpolasi.
@@ -126,7 +127,7 @@ sibuk, Ryzen 5 2600 yang membatasi.
   `S` `LARP_AMBIENT_SPECULAR=0.35` (aspal basah pantulan milky white "sky");
   `P` `LARP_ALIAS_CLEAR_UAV=all` (foto HP atas noise dari texture pooled lain);
   `I` `LARP_FG_SPIN_TAIL_US=1500` (pacer spin, opsional, AMER `d553490`);
-  `B` `LARP_FG_FAST_FADE=0` (bandingkan tanpa fade bayangan/gerak cepat).
+  `B` `LARP_FG_FAST_FADE=1` (bandingkan dengan fade bayangan/gerak cepat; default mati).
 
 **Hasil `play-uji.bat F S P` (20/12/2026, video `lari.mp4`, `nyetir mobil.mp4`, `galery foto.png`):**
 - `F` kept, now default `play.bat`: dengan FSR FG + perbaikan Larp-Navi mobil tidak lagi smear jadi blob dan limb runner hanya ghost ringan (XeSS-FG: limbs/cars smeared, white streaks by minimap).
@@ -240,8 +241,8 @@ very dense city, 7,000–12,000 objects).
 
 On screen (2× FG) 21–24 pictures a second in the dense city, none late and left out. The 23/12 morning session
 (before the frame generation fixes actually ran) in the same groups: 15.2 / 14.4 / 13.3 fps for 5,500–7,000 /
-7,000–9,000 / 9,000–12,000; the −0.8 to −1.4 fps gap is not yet pinned down (different route, or the cost of the
-VIllow FG passes now really running; test with `play-uji.bat F B` = without the new fade). **The 25 fps native
+7,000–9,000 / 9,000–12,000; the −0.8 to −1.4 fps gap is not mainly the fade: a 24/12 session without it (`F B`, 18 minutes)
+ran 18.9 / 17.6 / 15.7 / 14.9 / 13.2 / 11.8 fps and looked better to the player, so the fade is now off by default. **The 25 fps native
 target is not reached**: the card is 78–86% busy, the Ryzen 5 2600 limits.
 
 ### What VIllow adds and fixes (as of 23/12/2026)
@@ -291,7 +292,8 @@ target is not reached**: the card is 78–86% busy, the Ryzen 5 2600 limits.
 **Frame generation fixes now used (23/12 evening)**
 - FSR 3.1's car, car-shadow and screen-edge passes (`fgcar`) were built since 20/12 but never swapped in when the FSR
   context was made, so AMD's stock passes ran. `play.log` now says `FSR frame generation: VIllow passes swapped in`.
-- **Ghost and fast motion fade** (`LARP_FG_FAST_FADE`, on by default; idea as in Lossless Scaling): where the two real
+- **Ghost and fast motion fade** (`LARP_FG_FAST_FADE=1`; **off by default since 24/12**: in the player's A/B the picture
+  without it looked better, and it cost up to 0.5 fps; idea as in Lossless Scaling): where the two real
   frames disagree along the motion (hands, legs, a passing car) the generated picture takes the newer frame instead of
   both half-transparent; motion over 10% of the screen width a frame shows the newer frame.
 - **"Lossless Scaling" choice** in Frame generation (launcher and F10, `LARP_FRAME_GENERATOR=lossless`): MVFG (larp's
@@ -323,7 +325,7 @@ target is not reached**: the card is 78–86% busy, the Ryzen 5 2600 limits.
   `S` `LARP_AMBIENT_SPECULAR=0.35` (wet asphalt reflecting a milky white "sky");
   `P` `LARP_ALIAS_CLEAR_UAV=all` (phone photo with the top third noise from another pooled texture);
   `I` `LARP_FG_SPIN_TAIL_US=1500` (pacer spin, optional, AMER `d553490`);
-  `B` `LARP_FG_FAST_FADE=0` (compare without the ghost/fast motion fade).
+  `B` `LARP_FG_FAST_FADE=1` (compare with the ghost/fast motion fade; off by default).
 
 **Results of `play-uji.bat F S P` (20/12/2026, videos `lari.mp4`, `nyetir mobil.mp4`, `galery foto.png`):**
 - `F` kept, now the default of `play.bat`: with FSR frame generation and Larp-Navi's FSR fixes the car no longer smears into a blob and the runner's limbs only ghost lightly (XeSS-FG: limbs and cars smeared, white streaks by the minimap).
