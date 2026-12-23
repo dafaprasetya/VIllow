@@ -48,12 +48,11 @@ frame, hanya setelah semua pipeline selesai dikompilasi:
 **Audio XMA (AMER `43caa0d`, GPL-3.0-or-later)**
 - Decoder decode-ahead `LARP_AUDIO_BUFFER_MS` (default 30 ms, 0–500) sebelum menulis blok, jadi decoder yang kelaparan tetap punya blok siap.
 - `LARP_XMA_REFILL` (default on): suara yang kehabisan input menunggu title refill, bukan berakhir, sehingga tail-nya tetap main tanpa gap.
-- Tuning dibaca sekali di suara pertama; warm manifest mengecualikan nama, jadi ganti = reload tanpa shader recompile.
-- Backing blok Arc-held, addressing output overflow-safe, notifikasi bounds-checked.
+- Tuning dibaca sekali di suara pertama; warm manifest exclude nama → ganti = reload tanpa shader recompile.
 
 **XMA Decoder Dua-Worker (larpcity `a5bb04c`, GPL-3.0-or-later)**
-- `LARP_XMA_WORKERS` (1|2, default 1 produksi, 2 test): dua worker mempartisi slot indeks (`index % workers`), overlap decode pada core kedua untuk adegan sibuk. Warm manifest mengecualikan nama. Wake per-worker flags pada cache-line terpisah; park protocol SeqCst paired dengan waker.
-- `LARP_SOUND_THREADS` (default on): masuk MMCSS "Pro Audio" + `AVRT_PRIORITY_HIGH` (fallback `ABOVE_NORMAL`). `0` mematikan.
+- `LARP_XMA_WORKERS` (1|2, default 1 produksi, 2 test): dua worker partisi slot `index % workers`, wake per-worker flags cache-line terpisah, park protocol SeqCst.
+- `LARP_SOUND_THREADS` (default on): MMCSS "Pro Audio" + `AVRT_PRIORITY_HIGH` (fallback `ABOVE_NORMAL`). `0` mematikan.
 
 **Stabilitas (port larpcity, GPL-3.0-or-later)**
 - `pager`: slot 4 KiB dipakai ulang saat baca storage masih jalan — kandidat foto HP / tekstur rusak (`19bda2e`).
@@ -68,10 +67,10 @@ frame, hanya setelah semua pipeline selesai dikompilasi:
 - XAsync no self-deadlock (`3c67d69`).
 
 **Sampler LOD Bias Kedua (larpcity `5467467`)**
-- Kata bias kedua (di mana upscaler taruh negative mip bias) dijumlahkan ke bias host, bukan dibuang. NaN dihiraukan, sum clamp ke range D3D12.
+- Kata bias kedua dijumlahkan ke bias host, NaN dihiraukan, sum clamp D3D12 range.
 
 **Audit mandiri (diverifikasi sebelum perbaiki)**
-- Launcher: crowd/traffic density + window mode ditulis ke `settings.ini` kunci yg game baca (via `LARP_CROWD_DENSITY`/ `LARP_TRAFFIC_DENSITY`/ `LARP_DISPLAY_MODE` dari `villow.ini`); kunci usang dihapus.
+- Launcher: crowd/traffic density + mode layar ditulis ke `settings.ini` kunci yg game baca (via `LARP_CROWD_DENSITY`/ `LARP_TRAFFIC_DENSITY`/ `LARP_DISPLAY_MODE` dari `villow.ini`); kunci usang dihapus.
 - `settings.ini` read-modify-write aman (line terakhir menang, komentar inline dipotong, temp file + replace).
 - `larp.exe` start langsung, output redirect ke log (tanpa `cmd.exe`, no `%`/`!` expansion); exit handler wired before start; `villow.env` baca batch-style, cuma `LARP_`/`VILLOW_` names.
 - Loader: thread title `placement::title_start` (FTZ/DAZ) bukan diambil untuk std thread, jadi thread-attach state tidak ikut save/restore di `DllMain` title (`larp_loader::set_title_start`).
@@ -82,9 +81,13 @@ frame, hanya setelah semua pipeline selesai dikompilasi:
 - Panel F9: baris judul `VIllow` (pink logo GTA VI).
 - Menu F10: `VILLOW SETTINGS` di semua bahasa.
 
+**Mods Support (baru 23-12)**
+- Kategori **Mods** di Settings launcher: toggle native mods (`LARP_NO_MODS`), pilih folder mods, buka folder, refresh daftar.
+- Mendukung `.dll`/`.asi` di `<game_dir>\mods` atau custom via `LARP_MODS_DIR` / `villow.ini mods_dir`.
+
 **Skrip**
 - `build.bat`: release build (fat LTO, `-C target-cpu=x86-64-v3`) ke `target\villow`, FidelityFX SDK diambil sekali, runtime (Agility SDK, FSR, XeSS) salin dari paket Larp-Navi, shader-replace dari build ini.
-- `play.bat`: main harian. Preset "Series S NATIVO - Sem cortes" Larp-Navi dgn ukuran MeshEmu v16.9, FSR Native AA 1920x1080 (ditampilkan di 1366x768), FG XeSS 2x + XeLL; cache, data, log di `..\VIllow-data\villow`, log tanpa warna, 5 run terakhir disimpan.
+- `play.bat`: main harian. Preset "Series S NATIVO - Sem cortes" Larp-Navi dgn ukuran MeshEmu v16.9, FSR Native AA 1920x1080 (ditampilkan di 1366x768), FG 2x; cache, data, log di `..\VIllow-data\villow`, log tanpa warna, 5 run terakhir disimpan.
 - `play.bat` kembali ke **FSR Native AA** (20/12/2026): Quality menurunkan kartu ~94% → ~76% sibuk tapi FPS tidak naik (adegan padat 14.7 vs 15.8 fps Native): CPU yang membatasi, Native lebih halus gratis.
 - `play-uji.bat F S P I`: switch uji bug 20/12/2026 (juga di paket Larp-Navi):
   `F` FSR FG + perbaikan Larp-Navi (`LARP_FG_CAR_FIX`, `LARP_FG_CAR_SHADOW`, `LARP_FG_EDGE_FIX`, `LARP_FG_HUDLESS`) instead of XeSS-FG (smeared limbs, cars, minimap);
@@ -146,7 +149,7 @@ Output: `dist\VIllow-<versi>\` + zip + `SHA256SUMS.txt`.
 ### Masalah yang diketahui
 - Foto galeri HP menunjukkan atas 1/3 sebagai coloured noise (bentuk gambar masih terlihat) — juga di paket Larp-Navi; bukan alias pool. Dalam investigasi.
 - `barriers::tests::compute_list_accepts_sanitized_enhanced_barriers_on_host_gpu` gagal di PC ini dgn/tanpa perubahan ini (list `Close` return `E_INVALIDARG` di proses test).
-- **Warmup sesi pertama** setelah build ini lama (shader recompile penuh karena perbaikan `shaders\replace` 23/12: `07c93bfb` Wave32 halves + `191ecaed` flags atomic, `f917e45` interpolasi input pixel tidak terpakai).
+- **Warmup sesi pertama** setelah build ini lama (shader recompile penuh karena perbaikan `shaders\replace` 23/12: `07c93bfb` Wave32 halves + `191ecaed` atomic flags, `f917e45` unused input interpolation).
 
 ### Branch
 - `main` = `villow` (VIllow di atas Larp-Navi `rdna1/v16.9`, **branch utama**).
@@ -155,7 +158,7 @@ Output: `dist\VIllow-<versi>\` + zip + `SHA256SUMS.txt`.
 ### Kredit dan lisensi
 - LarpCity (github.com/larpcity/larp) — GPL-3.0-or-later.
 - Larp-Navi (github.com/kazin1898/Larp-Navi) — GPL-3.0-or-later.
-- VODKA (skuza-oss/VODKA) — GPL-3.0-or-later: FTZ/DAZ, reverb silent-skip.
+- VODKA (skuza-oss/VODKA) — GPL-3.0-or-later: FTZ/DAZ, silent-skip reverb.
 - AMER (github.com/MorizBrasco/amer) — GPL-3.0-or-later: FG pacer spin-tail, audio worker pools, XMA decoder tuning, XMA dual-worker, clzero loops, MFG Unlocker integration, XeSS FG fix, XeFG, XeLL, No-RT fixes, Reflex/Streamline audit.
 - larpcity commits: `0940e32`, `f538fc7`, `d553490`, `5467467`, `a5bb04c`, `19bda2e`, `6d2d5b5`, `d8c0d10`, `abffd38`, `f275d4f`, `441178b`, `66837f4`, `5617766`, `4f0dd24`, `c5f02f8`, `3c67d69`, `b2234fd`, `90f44c1` — GPL-3-0-or-later.
 - Larp-Navi built-in: FastMesh, fat LTO, Opus buffer reuse, flight recorder, `LARP_SAMPLE`, `LARP_RECORD_TIMES`, `LARP_FED_MAPPED`, `LARP_TWIN_KEEP`, MeshEmu v16.9.
@@ -235,6 +238,10 @@ Native game FPS (generated frames not counted), grouped by objects drawn per fra
 - F9 panel: `VIllow` title row (pink of game logo).
 - F10 menu: `VILLOW SETTINGS` in every language.
 
+**Mods Support (new 23/12)**
+- **Mods** category in Settings launcher: toggle native mods (`LARP_NO_MODS`), pick mods folder, open folder, refresh list.
+- Supports `.dll`/`.asi` in `<game_dir>\mods` or custom via `LARP_MODS_DIR` / `villow.ini mods_dir`.
+
 **Scripts**
 - `build.bat`: release build (fat LTO, `-C target-cpu=x86-64-v3`) into `target\villow`, FidelityFX SDK fetched once, runtime files (Agility SDK, FSR, XeSS) copied from a Larp-Navi package, shader replacements from this build.
 - `play.bat`: daily play. Larp-Navi's "Series S NATIVO - Sem cortes" preset with v16.9 MeshEmu sizes, FSR Native AA at 1920x1080 (shown at 1366x768), FG 2x; cache, data and logs in `..\VIllow-data\villow`, log without colour codes and last five runs kept.
@@ -268,7 +275,7 @@ Output: `target\villow\release\larp.exe` + runtime folders (D3D12, fsr, xess, sh
 ### How to play (release package, no build)
 1. Download `VIllow-<version>.zip` from GitHub Releases, extract.
 2. Run `VIllow.exe` (PS5-style launcher): **Play**, **Prepare shaders**, **Settings**.
-2. Set game folder once (pick folder containing `game_scarlett_master.exe`).
+3. Set game folder once (pick folder containing `game_scarlett_master.exe`).
 3. **Prepare shaders** once (compiles pipelines from previous sessions, then exits by itself).
 4. **Play** — FSR Native AA, FG 2x, log in `VIllow-data\villow\logs\play.log`.
 
@@ -299,7 +306,7 @@ Output: `dist\VIllow-<version>\` + zip + `SHA256SUMS.txt`.
 ### Known issues
 - Phone gallery photos show their top third as coloured noise in which the picture's shapes can still be seen (also in the Larp-Navi package); not the alias pool. Under investigation.
 - `barriers::tests::compute_list_accepts_sanitized_enhanced_barriers_on_host_gpu` fails on this PC with or without these changes (the list's `Close` returns `E_INVALIDARG` in the test process).
-- **First warmup session** after this build is slow (full shader recompile due to 23/12 `shaders\replace` fixes: `07c93bfb` Wave32 halves + `191ecaed` atomic flags, `f917e45` unused pixel input interpolation).
+- **First warmup session** after this build is slow (full shader recompile due to 23/12 `shaders\replace` fixes: `07c93bfb` Wave32 halves + `191ecaed` atomic flags, `f917e45` unused input interpolation).
 
 ### Branches
 - `main` = `villow` (VIllow on top of Larp-Navi `rdna1/v16.9`, **main branch**).
