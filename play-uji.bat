@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 rem Uji perbaikan bug grafis (SCREENSHOT 20-12) di atas play.bat. Huruf bisa digabung:
-rem   play-uji.bat F S P
+rem   play-uji.bat F S P I B   (B = fade ghost FG dimatikan, untuk membandingkan)
 rem   F  frame generation FSR milik Larp-Navi (sudah default di play.bat sejak 20-12; huruf ini tetap ada)
 rem      (LARP_FG_CAR_FIX mobil tidak meninggalkan jejak, LARP_FG_CAR_SHADOW bayangan mobil,
 rem      LARP_FG_EDGE_FIX tepi layar, LARP_FG_HUDLESS tanpa UI)
@@ -42,12 +42,19 @@ if /i "%~1"=="I" (
   shift
   goto next
 )
-echo Huruf tidak dikenal: %~1. Pakai F, S, P dan/atau I. 1>&2
+if /i "%~1"=="B" (
+  rem Tanpa fade ghost/gerak cepat FG (default nyala sejak 23-12), untuk pembanding.
+  set "LARP_FG_FAST_FADE=0"
+  set "MODES=%MODES% B"
+  shift
+  goto next
+)
+echo Huruf tidak dikenal: %~1. Pakai F, S, P, I dan/atau B. 1>&2
 exit /b 2
 
 :run
 if not defined MODES (
-  echo Pakai: play-uji.bat F S P I  ^(satu atau lebih huruf^) 1>&2
+  echo Pakai: play-uji.bat F S P I B  ^(satu atau lebih huruf^) 1>&2
   exit /b 2
 )
 title VIllow uji:%MODES%

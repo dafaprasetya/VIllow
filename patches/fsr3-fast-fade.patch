@@ -1,0 +1,78 @@
+LARP: fast motion and ghost fade in FSR 3.1 interpolation (crates/larp-gpu/src/fgcar, LARP_FG_FAST_FADE,
+on by default; LARP_NO_FAST_FADE builds the pass without it). A pixel whose two real-frame samples along
+the game vector disagree (a limb or car moved past the background) leans to the current frame instead of
+blending a see-through double; past 10% of the width per frame the current frame is taken. Applied after
+fsr3-car-shadow.patch, by crates/larp-gpu/build.rs, to FidelityFX SDK v2.4.0.
+
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
+index 573df0e..54e6b44 100644
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
+@@ -98,6 +98,25 @@ FfxFloat32 ComputeGenerationEdgeFade(FfxFloat32x2 fRectMarginPx, FfxFloat32x2 fO
+     return ffxMax(fFade.x, fFade.y);
+ }
+ 
++// LARP: fast camera motion fade — avoid double-image smearing of fast objects.
++#if !(defined(LARP_NO_FAST_FADE) && LARP_NO_FAST_FADE)
++static const FfxFloat32 LarpFastStart = 0.04f;  // 4% of display width
++static const FfxFloat32 LarpFastEnd   = 0.10f;  // 10% of display width
++// A pixel that moved past this share of the width starts to count as a ghost,
++// fully at LarpGhostStart + LarpGhostSpan.
++static const FfxFloat32 LarpGhostStart = 0.004f;
++static const FfxFloat32 LarpGhostSpan  = 0.012f;
++
++FfxFloat32 LarpFastFade(FfxFloat32x2 fMotionVector, FfxFloat32x2 fDisplaySize)
++{
++    FfxFloat32 fFastPx = length(fMotionVector * fDisplaySize);
++    FfxFloat32 fStart  = LarpFastStart * fDisplaySize.x;
++    FfxFloat32 fEnd    = LarpFastEnd   * fDisplaySize.x;
++    FfxFloat32 fT      = (fFastPx - fStart) / ffxMax(fEnd - fStart, 1e-4f);
++    return ffxSaturate(fT);
++}
++#endif
++
+ // LARP: the player's car (crates/larp-gpu/src/fgcar). Our disocclusion pass
+ // writes each channel as n / 255, n = 16 * validity (0 to 15) + the shadow
+ // zone's weight (1 to 14; 0 or 15 none): validity eases from both frames to one
+@@ -268,6 +287,17 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+         return;
+     }
+ 
++#if !(defined(LARP_NO_FAST_FADE) && LARP_NO_FAST_FADE)
++    FfxFloat32 fFastFade = LarpFastFade(gameMv.fMotionVector, FfxFloat32x2(DisplaySize()));
++    if (fFastFade >= 1.0f)
++    {
++        fInterpolatedColor = LoadCurrentBackbuffer(iPxPos).rgb;
++        fInPaintingWeight = 0.0f;
++        return;
++    }
++#endif
++
++
+ 
+     InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get in previous frame buffer, the color of interpolated pixel
+     InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get color in current framebuffer, of color of interpolated pixel
+@@ -355,7 +385,22 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+         }
+     }
+ 
+-    // LARP: next to the player's car, away from the screen's edge: with a
++    #if !(defined(LARP_NO_FAST_FADE) && LARP_NO_FAST_FADE)
++    // LARP: where the two real frames disagree along the game's vector (a
++    // limb or a car that moved past the background between them), the
++    // blend of the two draws it twice, as a see-through ghost. Lean that
++    // pixel toward the current frame, by how far apart the samples are and
++    // how far it moved; road and walls the two frames agree on keep their
++    // generated colour, so a camera pan stays smooth.
++    const FfxFloat32 fMovedPx = length(gameMv.fMotionVector * FfxFloat32x2(DisplaySize()));
++    const FfxFloat32 fMoved = ffxSaturate((fMovedPx - LarpGhostStart * DisplaySize().x) / (LarpGhostSpan * DisplaySize().x));
++    const FfxFloat32 fGhost = (fPrevColorGame.fBilinearWeightSum > 0.0f && fCurrColorGame.fBilinearWeightSum > 0.0f)
++        ? LarpDisagreement(fPrevColorGame.fRaw, fCurrColorGame.fRaw) * fMoved
++        : 0.0f;
++    fInterpolatedColor = ffxLerp(fInterpolatedColor, LoadCurrentBackbuffer(iPxPos).rgb, ffxMax(fFastFade, fGhost));
++#endif
++
++// LARP: next to the player's car, away from the screen's edge: with a
+     // sample of each real frame along the game's vector, the one on this
+     // pixel's side of the shadow; with one (the car hid the other), this
+     // pixel's own where the sample is off the shadow's side.

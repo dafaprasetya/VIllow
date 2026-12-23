@@ -334,11 +334,34 @@ impl Context {
         };
         // AMD's runtime only: DittoSR's answers no version query.
         let pinned = if matches!(library, ffx::Library::Amd) { pinned_version(library) } else { None };
-        let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
-        if pinned.is_some() && (result != OK || handle.is_null()) {
-            // The pin refused: the runtime's own pick, as without the switch.
-            tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
-            (result, handle) = create(None)?;
+        let made = || -> Result<(u32, ffx::Context), String> {
+            let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
+            if pinned.is_some() && (result != OK || handle.is_null()) {
+                // The pin refused: the runtime's own pick, as without the switch.
+                tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
+                (result, handle) = create(None)?;
+            }
+            Ok((result, handle))
+        };
+        // VIllow: AMD's passes swapped for ours while the context makes its pipelines
+        // (`crate::fgcar`: the car fix, the screen-edge fade, the ghost fade). This tree
+        // made the context without it, so none of the fixes ever ran.
+        let wanted = if matches!(library, ffx::Library::Amd) { crate::fgcar::wanted() } else { Default::default() };
+        let device = crate::host::host().map(|h| h.device.clone());
+        let (made, patched) = match &device {
+            Some(device) => crate::fgcar::swap::creating(device, flags & DEPTH_INVERTED != 0, wanted, made),
+            None => (made(), Default::default()),
+        };
+        let (result, mut handle) = made?;
+        if wanted.any() {
+            tracing::info!(
+                disocclusion = patched.disocclusion,
+                interpolation = patched.interpolation,
+                "FSR frame generation: VIllow passes swapped in (car {}, edge {}, ghost fade {})",
+                wanted.car,
+                wanted.edge,
+                wanted.fast
+            );
         }
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
@@ -352,7 +375,7 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory, patched: Default::default() })
+        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory, patched })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;

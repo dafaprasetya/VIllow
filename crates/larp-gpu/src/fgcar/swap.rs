@@ -41,16 +41,21 @@ static DISOCCLUSION_STANDARD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/
 static DISOCCLUSION_INVERTED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/disocclusion-inverted.dxil"));
 static INTERPOLATION_EDGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/interpolation.dxil"));
 static INTERPOLATION_PLAIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/interpolation-no-edge.dxil"));
+static INTERPOLATION_EDGE_FAST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/interpolation-fast-fade.dxil"));
+static INTERPOLATION_PLAIN_FAST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/interpolation-no-edge-fast-fade.dxil"));
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Wanted {
     pub(crate) car: bool,
     pub(crate) edge: bool,
+    /// From larpcity/LSFG-style fast-motion fade: lean toward the current
+    /// frame when motion is too fast for a clean interpolation.
+    pub(crate) fast: bool,
 }
 
 impl Wanted {
     pub(crate) fn any(self) -> bool {
-        self.car || self.edge
+        self.car || self.edge || self.fast
     }
 }
 
@@ -145,7 +150,12 @@ fn ours_for(hash: u128, inverted: bool, wanted: Wanted) -> Option<(&'static [u8]
         let ours = if inverted { DISOCCLUSION_INVERTED } else { DISOCCLUSION_STANDARD };
         Some((ours, Passes { disocclusion: true, interpolation: false }))
     } else if wanted.any() && INTERPOLATION.contains(&hash) {
-        let ours = if wanted.edge { INTERPOLATION_EDGE } else { INTERPOLATION_PLAIN };
+        let ours = match (wanted.edge, wanted.fast) {
+            (true, true) => INTERPOLATION_EDGE_FAST,
+            (true, false) => INTERPOLATION_EDGE,
+            (false, true) => INTERPOLATION_PLAIN_FAST,
+            (false, false) => INTERPOLATION_PLAIN,
+        };
         Some((ours, Passes { disocclusion: false, interpolation: true }))
     } else {
         None
@@ -202,7 +212,7 @@ mod tests {
     /// Drivers refuse unsigned DXIL (a checksum of zeroes).
     #[test]
     fn ours_are_signed_dxbc_containers() {
-        for ours in [DISOCCLUSION_STANDARD, DISOCCLUSION_INVERTED, INTERPOLATION_EDGE, INTERPOLATION_PLAIN] {
+        for ours in [DISOCCLUSION_STANDARD, DISOCCLUSION_INVERTED, INTERPOLATION_EDGE, INTERPOLATION_PLAIN, INTERPOLATION_EDGE_FAST, INTERPOLATION_PLAIN_FAST] {
             let length = u32::from_le_bytes(ours[24..28].try_into().unwrap()) as usize;
             assert_eq!(length, ours.len());
             assert!(checksum(ours).is_some_and(|hash| hash != 0));
@@ -211,8 +221,8 @@ mod tests {
 
     #[test]
     fn nested_context_and_unwind_restore_the_outer_state() {
-        let outer = Wanted { car: true, edge: false };
-        let inner = Wanted { car: false, edge: true };
+        let outer = Wanted { car: true, edge: false, fast: false };
+        let inner = Wanted { car: false, edge: true, fast: false };
         with_making(false, outer, || {
             with_making(true, inner, || {
                 assert_eq!(MAKING.with(Cell::get).unwrap().1, inner);
@@ -226,9 +236,9 @@ mod tests {
 
     #[test]
     fn each_pass_is_swapped_only_when_asked() {
-        let car = Wanted { car: true, edge: false };
-        let edge = Wanted { car: false, edge: true };
-        let both = Wanted { car: true, edge: true };
+        let car = Wanted { car: true, edge: false, fast: false };
+        let edge = Wanted { car: false, edge: true, fast: false };
+        let both = Wanted { car: true, edge: true, fast: false };
         let (d, i) = (
             Passes { disocclusion: true, interpolation: false },
             Passes { disocclusion: false, interpolation: true },

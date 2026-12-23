@@ -127,7 +127,7 @@ const FILES: [(&str, &str); 13] = [
 ];
 
 /// `patches/<name>.patch`, applied in this order.
-const PATCHES: &[&str] = &["fsr3-edge-fade", "fsr3-car-disocclusion", "fsr3-car-shadow"];
+const PATCHES: &[&str] = &["fsr3-edge-fade", "fsr3-car-disocclusion", "fsr3-car-shadow", "fsr3-fast-fade"];
 
 /// The folder of the patched sources: the SDK's files, checked against [`FILES`], with
 /// [`PATCHES`] applied, in `target/ffx-fg-v2.4.0/patched`. The files are read from
@@ -248,19 +248,29 @@ fn write(to: &Path, bytes: &[u8]) {
     }
 }
 
-/// Output, shader (`ffx_frameinterpolation_<shader>.hlsl`), extra define.
-const PASSES: [(&str, &str, Option<&str>); 4] = [
-    ("disocclusion.dxil", "disocclusion_mask_pass", None),
+/// Output, shader (`ffx_frameinterpolation_<shader>.hlsl`), extra defines.
+const PASSES: [(&str, &str, &[&str]); 6] = [
+    ("disocclusion.dxil", "disocclusion_mask_pass", &[]),
     (
         "disocclusion-inverted.dxil",
         "disocclusion_mask_pass",
-        Some("FFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH=1"),
+        &["FFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH=1"],
     ),
-    ("interpolation.dxil", "pass", None),
+    ("interpolation.dxil", "pass", &["LARP_NO_FAST_FADE=1"]),
     (
         "interpolation-no-edge.dxil",
         "pass",
-        Some("LARP_NO_EDGE_FADE=1"),
+        &["LARP_NO_EDGE_FADE=1", "LARP_NO_FAST_FADE=1"],
+    ),
+    (
+        "interpolation-fast-fade.dxil",
+        "pass",
+        &[],
+    ),
+    (
+        "interpolation-no-edge-fast-fade.dxil",
+        "pass",
+        &["LARP_NO_EDGE_FADE=1"],
     ),
 ];
 
@@ -272,10 +282,10 @@ fn passes() {
     let failed: Vec<String> = std::thread::scope(|scope| {
         let jobs: Vec<_> = PASSES
             .iter()
-            .map(|&(name, shader, define)| {
+            .map(|&(name, shader, defines)| {
                 let (fsr3, to, compiler) = (&fsr3, out.join(name), &compiler);
                 scope.spawn(move || {
-                    compile(compiler, fsr3, shader, define, &to).map_err(|e| format!("{name}: {e}"))
+                    compile(compiler, fsr3, shader, defines, &to).map_err(|e| format!("{name}: {e}"))
                 })
             })
             .collect();
@@ -294,7 +304,7 @@ fn compile(
     dxc: &Path,
     fsr3: &Path,
     shader: &str,
-    define: Option<&str>,
+    defines: &[&str],
     to: &Path,
 ) -> Result<(), String> {
     let mut command = Command::new(dxc);
@@ -310,7 +320,7 @@ fn compile(
         "-Qstrip_rootsignature",
     ]);
     command.args(["-DFFX_GPU=1", "-DFFX_HLSL=1", "-DFFX_HALF=0"]);
-    if let Some(define) = define {
+    for define in defines {
         command.arg(format!("-D{define}"));
     }
     let run = command

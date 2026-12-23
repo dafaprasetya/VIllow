@@ -11,6 +11,7 @@
 //!   leans toward the real frames where they disagree next to the car.
 //! - `LARP_FG_EDGE_FIX`: a screen-edge fade, against the smeared band along
 //!   the screen's edges while the camera moves.
+//! - `LARP_FG_FAST_FADE`: ghost and fast-motion fade (see [`fast_on`]).
 //!
 //! FSR 3.1's generator in the shipped DLL only; FSR 4's ML generator is left alone.
 
@@ -34,8 +35,18 @@ pub(crate) fn shadow_on() -> bool {
     *ON.get_or_init(|| on() && switch("LARP_FG_CAR_SHADOW", "car fix's shadow"))
 }
 
+/// `LARP_FG_FAST_FADE` (VIllow, on by default; `0` off): pixels whose two real
+/// frames disagree along the game's vector (a limb, a car moving past the
+/// background) lean to the current frame instead of a see-through double, and
+/// motion past 10% of the width a frame takes the current frame
+/// (`patches/fsr3-fast-fade.patch`).
+pub(crate) fn fast_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("LARP_FG_FAST_FADE", "ghost and fast motion fade"))
+}
+
 pub(crate) fn wanted() -> swap::Wanted {
-    swap::Wanted { car: on(), edge: edge_on() }
+    swap::Wanted { car: on(), edge: edge_on(), fast: fast_on() }
 }
 
 fn switch(variable: &str, what: &str) -> bool {

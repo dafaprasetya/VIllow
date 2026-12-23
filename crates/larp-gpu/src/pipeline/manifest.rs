@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 54] = [
+const RUNTIME_ONLY: [&str; 55] = [
     "LARP_PRELOAD",
     "LARP_PIPELINE_NO_HOLD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
@@ -108,6 +108,7 @@ const RUNTIME_ONLY: [&str; 54] = [
     // (dlssfg::spin_tail): neither is part of a pipeline's description.
     "LARP_FG_GAP_INTERVALS",
     "LARP_FG_SPIN_TAIL_US",
+    "LARP_FG_FAST_FADE",
     // The XMA decoder workers, decode-ahead and refill tuning, and the
     // MMCSS sound threads switch are read once at the first voice and
     // do not change the pipeline's description.

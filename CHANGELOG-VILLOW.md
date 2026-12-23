@@ -10,6 +10,24 @@ Why this base (20/12/2026, same save and route, frame generation 2x): in the den
 Larp-Navi v16.7 ran 15.8 fps against 12.4 for VIllow on LumeGX 1.0.9-beta1, rendering 1080p natively (FSR Native AA)
 with the card about 94% busy, while LumeGX at 1280x720 left the card about 63% busy and the processor bound.
 
+## 23/12/2026 (evening): frame generation fixes actually used, ghost fade, processor ports, Mods
+- **FSR 3.1 frame generation fixes were never used in this tree** (`fsrfg::Context::make`): the car, car-shadow and
+  edge passes (`fgcar`) were built but the hook that swaps them in while AMD's context is made was never called, so
+  every fix since 20/12 ran stock AMD passes. Now the context is made inside `fgcar::swap::creating`, and `play.log`
+  says `FSR frame generation: VIllow passes swapped in (car .., edge .., ghost fade ..)`.
+- **Ghost and fast motion fade** (`patches/fsr3-fast-fade.patch`, `LARP_FG_FAST_FADE`, on; idea as in Lossless
+  Scaling and AMD's own edge fade): where the two real frames disagree along a moving object's path (hands, legs,
+  a passing car), the generated picture leans on the newer frame instead of showing both half-transparent; motion
+  over 10% of the screen width a frame shows the newer frame. Still background keeps being interpolated.
+- **Processor work ported from larpcity (GPL-3.0-or-later)**: directory slots changed per heap instead of scanning
+  every copy's id (`memory`, `0f104d9`), a copy's pages inline (`a56e712`), guard removal without temporary lists
+  (`watch`, `d1f425d`), copies before the card's work folded into the dirty-range list when they touch other
+  resources (`host::card_before`, `08d3ea9`).
+- **Launcher: Mods category** (as in VODKA): mods on/off (`LARP_NO_MODS`), open the `mods` folder next to larp.exe,
+  refresh, and each `.dll`/`.asi` on or off (renamed to `.off`).
+- Measured and not used: `LARP_SKIP_NORT_PROBES=1` with `LARP_OPT_SKIP_UNTOUCHED_LISTS=1` dropped 14 draws and 2
+  indirect executions a frame (ghost-looking hands and legs); both stay `0`, `play-uji.bat` no longer offers them.
+
 ## Changed (less work for the processor, same output)
 - **Convolution reverb skips silent work** (`dsp::convolution`; idea from VODKA, skuza-oss/VODKA, GPL-3.0-or-later):
   an all-zero input block is not transformed, silent history slots and all-zero impulse partitions are not

@@ -100,12 +100,39 @@ struct Numbered {
     /// The last frame something named one of its pages (a root view, a
     /// constant, a fault).
     used: std::cell::Cell<u64>,
-    /// The directory pages that show it.
-    pages: Vec<u32>,
+    /// The directory pages that show it (from larpcity a56e712,
+    /// GPL-3.0-or-later: the first consecutive run is inline, pages after
+    /// gaps go in `extra`, so whole copies allocate nothing for pages).
+    pages: CopyPages,
     /// Of a buffer of pieces: the section numbered, as its offset in the
     /// copy and its bytes; the directory's offsets and the
     /// raw view are the section's.
     section: Option<(u64, u64)>,
+}
+
+/// The directory pages of a copy: the first consecutive run inline, pages
+/// after gaps and direct mappings in insertion order.
+#[derive(Default)]
+struct CopyPages {
+    run: std::ops::Range<u32>,
+    extra: Vec<u32>,
+}
+
+impl CopyPages {
+    fn push(&mut self, page: u32) {
+        // The last directory page is reserved, so the end fits in u32.
+        if self.run.is_empty() {
+            self.run = page..page + 1;
+        } else if page == self.run.end && self.extra.is_empty() {
+            self.run.end += 1;
+        } else {
+            self.extra.push(page);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.run.clone().chain(self.extra.iter().copied())
+    }
 }
 
 impl Numbered {
@@ -122,8 +149,60 @@ impl Numbered {
 
 struct HeapRun {
     base: u32,
-    shown: Vec<u64>,
+    slots: DirectorySlots,
     handed: u64,
+}
+
+/// From larpcity 0f104d9 (GPL-3.0-or-later): changed directory descriptors
+/// are tracked per heap with a pair of bitsets instead of scanning every
+/// copy id on each hand-out. `pending` marks slots changed since the last
+/// `sync`; `bound` remembers which slots this heap has actually written, so
+/// a slot that never held a copy is not cleared by mistake.
+const SLOT_BITS: usize = u64::BITS as usize;
+const SLOT_WORDS: usize = (COPIES as usize).div_ceil(SLOT_BITS);
+
+#[derive(Default)]
+struct DirectorySlots {
+    pending: [u64; SLOT_WORDS],
+    bound: [u64; SLOT_WORDS],
+}
+
+impl DirectorySlots {
+    fn new<T>(copies: &[Option<T>]) -> Self {
+        let mut slots = Self::default();
+        for (n, copy) in copies.iter().enumerate() {
+            if copy.is_some() {
+                slots.changed(n);
+            }
+        }
+        slots
+    }
+
+    fn changed(&mut self, n: usize) {
+        self.pending[n / SLOT_BITS] |= 1 << (n % SLOT_BITS);
+    }
+
+    /// Publish only the final occupant of each changed slot, in slot order,
+    /// and never clear a slot this heap never bound.
+    fn sync<T>(&mut self, copies: &[Option<T>], mut write: impl FnMut(usize, Option<&T>)) {
+        for (word, bits) in self.pending.iter_mut().enumerate() {
+            while *bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let mask = 1u64 << bit;
+                let n = word * SLOT_BITS + bit;
+                let copy = copies[n].as_ref();
+                if copy.is_some() || self.bound[word] & mask != 0 {
+                    write(n, copy);
+                    if copy.is_some() {
+                        self.bound[word] |= mask;
+                    } else {
+                        self.bound[word] &= !mask;
+                    }
+                }
+                *bits &= *bits - 1;
+            }
+        }
+    }
 }
 
 /// A number is given back only if nothing named its copy for this many
@@ -347,6 +426,9 @@ impl Memory {
                 };
                 self.handed += 1;
                 self.refresh_epoch += 1;
+                for run in self.heaps.values_mut() {
+                    run.slots.changed(n);
+                }
                 self.by_shadow.insert(
                     key,
                     CopyNumber::try_from(n).expect("copy index is bounded by COPIES"),
@@ -355,7 +437,7 @@ impl Memory {
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
-                let mut pages = Vec::new();
+                let mut pages = CopyPages::default();
                 let (first, len) = {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
@@ -473,8 +555,11 @@ impl Memory {
     /// [`Memory::give_back`], with the copy that had the number.
     fn take_back(&mut self, n: usize) -> Option<Numbered> {
         let c = self.copies.get_mut(n).and_then(Option::take)?;
+        for run in self.heaps.values_mut() {
+            run.slots.changed(n);
+        }
         let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
-        for &page in &c.pages {
+        for page in c.pages.iter() {
             if self.copy_number(u64::from(page)) == number {
                 self.empty(u64::from(page));
             }
@@ -738,29 +823,21 @@ pub(crate) fn ready(
         // Held for the heap's life: not given back with a list's slots.
         let base = heap.dynamic(COPIES + 1)?;
         heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+        let slots = DirectorySlots::new(&m.copies);
+        m.heaps.insert(key, HeapRun { base, slots, handed: 0 });
     }
     let (handed, copies) = (m.handed, &m.copies);
     let run = m.heaps.get_mut(&key)?;
     if run.handed != handed {
-        // Slots of numbers handed out (or given back) since: the copy that
-        // has the number now, or the null view.
-        run.shown.resize(copies.len(), 0);
-        for (n, c) in copies.iter().enumerate() {
-            let id = c.as_ref().map_or(0, |c| c.id);
-            if run.shown[n] == id {
-                continue;
+        // Each changed slot now shows its latest occupant or the null view.
+        run.slots.sync(copies, |n, copy| match copy {
+            Some(c) => {
+                let (_, len) = c.span();
+                let at = c.section.map_or(0, |s| s.0);
+                heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
             }
-            match c {
-                Some(c) => {
-                    let (_, len) = c.span();
-                    let at = c.section.map_or(0, |s| s.0);
-                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
-                }
-                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
-            }
-            run.shown[n] = id;
-        }
+            None => heap.null_raw_uav_at(run.base + 1 + n as u32),
+        });
         run.handed = handed;
     }
     let base = run.base;

@@ -9901,6 +9901,33 @@ impl Host {
         if !copies.is_empty() {
             self.behind_copies(crate::queues::GRAPHICS);
         }
+
+        // From larpcity 08d3ea9 (GPL-3.0-or-later): a dirty-buffer update
+        // and a copy between other buffers can share one command list.
+        // Keep the old list boundary when either endpoint aliases a dirty
+        // buffer: its implicit COPY state must decay before the compute
+        // pass transitions that buffer to NON_PIXEL_SHADER_RESOURCE.
+        fn copy_resources_disjoint_from_dirty(
+            mut dirty: impl Iterator<Item = usize>,
+            source: usize,
+            destination: usize,
+        ) -> bool {
+            dirty.all(|resource| resource != source && resource != destination)
+        }
+        let merge_copies = !dirty.is_empty()
+            && !copies.is_empty()
+            && copies.iter().all(|c| {
+                copy_resources_disjoint_from_dirty(
+                    dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize),
+                    Arc::as_ptr(&c.src) as usize,
+                    Arc::as_ptr(&c.dst) as usize,
+                )
+            });
+        #[cfg(feature = "diagnostics")]
+        if !dirty.is_empty() && !copies.is_empty() && !merge_copies {
+            crate::shadow::CARD_COPY_MERGE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        }
+
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
@@ -9917,7 +9944,7 @@ impl Host {
                         list.Reset(allocator, None)
                     })?;
                     crate::cardzones::layer(list, true, "layer: card copies brought up to date");
-                    let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
+                    let copy_dirty_ranges = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
                         for &(a, b) in ranges {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
@@ -9930,7 +9957,7 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        copies(shadow, staging, ranges);
+                        copy_dirty_ranges(shadow, staging, ranges);
                         if before.is_some() && !ranges.is_empty() {
                             barriers.push(transition(
                                 &shadow.buffer,
@@ -9973,6 +10000,11 @@ impl Host {
                             list.Dispatch(run.pieces, 1, 1);
                         }
                     }
+                    if merge_copies {
+                        for c in &copies {
+                            list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
+                        }
+                    }
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
@@ -9993,8 +10025,9 @@ impl Host {
         // source, or its destination): the copies between host copies,
         // behind the flights' shader writes (the graphics queue's by its
         // order, the compute queue's by the wait above), ahead of the
-        // submission's lists.
-        if !copies.is_empty() {
+        // submission's lists. If they were merged into the dirty list
+        // above, skip this second list.
+        if !copies.is_empty() && !merge_copies {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for copies between host copies on the card"));
             };
