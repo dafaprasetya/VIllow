@@ -28,6 +28,8 @@ mkdir "%PKG%\bin"
 echo Launcher ...
 rem Launcher dibangun dari launcher\ (build-launcher.bat); gambar dari launcher\assets\ bila ada.
 if exist "%~dp0launcher\build-launcher.bat" (
+  rem Paket rilis publik: tanpa artwork resmi (background.png, logo-gta6.png tidak ada di git).
+  set "VILLOW_NO_ARTWORK=1"
   call "%~dp0launcher\build-launcher.bat" "%PKG%"
   if errorlevel 1 (
     echo Launcher gagal dikompilasi. 1>&2
