@@ -27,20 +27,37 @@ dengan satu tujuan: **membuat GTA VI (salinan Xbox Series milik Anda) playable d
 PC acuan: **Ryzen 5 2600** (6 core / 12 thread), **RX 5700 XT 8 GB** (RDNA 1: tanpa mesh shader, tanpa ray tracing),
 RAM 16 GB DDR4-2667, layar 1366x768. Di PC seperti ini game dibatasi oleh **CPU**.
 
-### Hasil terukur (23-12-2026, rute kota yang sama, frame generation 2x)
+### Hasil terukur (frame generation FSR 2x, FSR Native AA 1080p, preset Series S tanpa pengurangan)
 FPS asli game (frame hasil frame generation tidak dihitung), dikelompokkan menurut jumlah objek yang digambar per
-frame, hanya setelah semua pipeline selesai dikompilasi:
+frame, hanya jendela setelah semua pipeline selesai dikompilasi. Kolom 20-12 = rute kota yang sama; kolom 23-12 =
+sesi main 29 menit (sebagian besar di kota sangat padat, 7.000–12.000 objek).
 
-| Objek per frame | VIllow lama (LumeGX 1.0.9) | Larp-Navi v16.7 | **VIllow (sekarang)** |
+| Objek per frame | VIllow lama (LumeGX 1.0.9), 20-12 | Larp-Navi v16.7, 20-12 | **VIllow 23-12 malam** |
 |---|---|---|---|
-| 1.500–3.500 (ringan) | 19,0 fps | 20,0 fps | **18,4–19,7 fps** |
-| 3.500–4.500 | 14,7 fps | 16,9 fps | **15,6–17,1 fps** |
-| 4.500–5.500 | 13,5 fps | 16,1 fps | **15,7–15,8 fps** |
-| 5.500+ (kota padat, hujan, polisi) | 12,4 fps | 15,8 fps | **14,6–14,7 fps** |
+| 1.500–3.500 (ringan) | 19,0 fps | 20,0 fps | **18,2 fps** |
+| 3.500–4.500 | 14,7 fps | 16,9 fps | **17,5 fps** |
+| 4.500–5.500 | 13,5 fps | 16,1 fps | **15,4 fps** |
+| 5.500–7.000 | 12,4 fps (5.500+) | 15,8 fps (5.500+) | **14,4 fps** |
+| 7.000–9.000 | – | – | **13,0 fps** |
+| 9.000–12.000 | – | – | **12,1 fps** |
+
+Di layar (FG 2x) 21–24 gambar/detik di kota padat, 0 gambar telat dibuang. Sesi pagi 23-12 (sebelum perbaikan FG
+benar-benar aktif) di kelompok yang sama: 15,2 / 14,4 / 13,3 fps untuk 5.500–7.000 / 7.000–9.000 / 9.000–12.000;
+selisih −0,8 s.d. −1,4 fps belum terbukti penyebabnya (rute berbeda, atau biaya pass FG VIllow yang sekarang
+benar-benar jalan; uji `play-uji.bat F B` = tanpa fade baru). **Target 25 fps asli belum tercapai**: kartu 78–86%
+sibuk, Ryzen 5 2600 yang membatasi.
 
 ### Yang ditambahkan dan diperbaiki VIllow (per 23-12-2026)
 
 **Frame Generation**
+- **Perbaikan FG FSR 3.1 akhirnya benar-benar dipakai** (23-12 malam): pass mobil, bayangan mobil dan tepi layar
+  (`fgcar`) sudah di-build sejak 20-12 tapi tidak pernah dipasang saat konteks FSR dibuat, jadi selama ini pass asli
+  AMD yang jalan. `play.log` sekarang menulis `FSR frame generation: VIllow passes swapped in (car true, edge true,
+  ghost fade true)`.
+- **Fade bayangan dan gerak cepat** (`LARP_FG_FAST_FADE`, default nyala; ide seperti Lossless Scaling): bagian yang
+  beda di dua frame asli sepanjang arah gerak (tangan, kaki, mobil lewat) diambil dari frame terbaru, bukan dua-duanya
+  setengah transparan; gerak lebih dari 10% lebar layar per frame memakai frame terbaru. Latar diam tetap
+  diinterpolasi.
 - History reset setelah gap panjang untuk FSR juga (larpcity `0940e32`, GPL-3.0-or-later): gap melewati `LARP_FG_GAP_INTERVALS` interval biasa (default 3, coba 2 untuk hitch 100–150 ms) memulai history generator lagi, tidak interpolasi melintasi gap.
 - Present parts FG diukur dengan `LARP_CARD_TIMES` (larpcity `f538fc7`).
 - **Pacer spin tail** opsional sebelum tiap gambar (`LARP_FG_SPIN_TAIL_US`, default 0 = mati; AMER `d553490`): pacer bisa *spin* tanpa kunci microseconds terakhir sebelum present, jadi present tidak telat oleh latency timer Windows (sering 1 ms atau lebih). Bisa `1500` uji jika ada core sisa; bandingkan baris `frame generation shown:`. Tidak dipakai XeSS-FG.
@@ -81,19 +98,27 @@ frame, hanya setelah semua pipeline selesai dikompilasi:
 - Panel F9: baris judul `VIllow` (pink logo GTA VI).
 - Menu F10: `VILLOW SETTINGS` di semua bahasa.
 
-**Mods Support (baru 23-12)**
-- Kategori **Mods** di Settings launcher: toggle native mods (`LARP_NO_MODS`), pilih folder mods, buka folder, refresh daftar.
-- Mendukung `.dll`/`.asi` di `<game_dir>\mods` atau custom via `LARP_MODS_DIR` / `villow.ini mods_dir`.
+**CPU (port larpcity, GPL-3.0-or-later, gambar sama)**
+- Slot descriptor direktori ditandai per heap, bukan scan id tiap copy (`0f104d9`); halaman copy inline (`a56e712`);
+  hapus guard tanpa list sementara (`d1f425d`); copy sebelum kerja kartu digabung ke list dirty-range (`08d3ea9`).
+- Diukur dan **tidak dipakai**: `LARP_SKIP_NORT_PROBES=1` + `LARP_OPT_SKIP_UNTOUCHED_LISTS=1` membuang 14 draw dan 2
+  indirect per frame (tangan/kaki seperti hantu); keduanya tetap `0`.
+
+**Mods (seperti VODKA, baru 23-12)**
+- Kategori **Mods** di Settings launcher: semua mod nyala/mati (`LARP_NO_MODS`), buka folder `mods` (di samping
+  `larp.exe`, yaitu `bin\mods`), refresh daftar, dan tiap file `.dll`/`.asi` nyala/mati (dimatikan = diberi akhiran
+  `.off`). larp juga membaca `%LOCALAPPDATA%\larp\mods`.
 
 **Skrip**
 - `build.bat`: release build (fat LTO, `-C target-cpu=x86-64-v3`) ke `target\villow`, FidelityFX SDK diambil sekali, runtime (Agility SDK, FSR, XeSS) salin dari paket Larp-Navi, shader-replace dari build ini.
 - `play.bat`: main harian. Preset "Series S NATIVO - Sem cortes" Larp-Navi dgn ukuran MeshEmu v16.9, FSR Native AA 1920x1080 (ditampilkan di 1366x768), FG 2x; cache, data, log di `..\VIllow-data\villow`, log tanpa warna, 5 run terakhir disimpan.
 - `play.bat` kembali ke **FSR Native AA** (20/12/2026): Quality menurunkan kartu ~94% → ~76% sibuk tapi FPS tidak naik (adegan padat 14.7 vs 15.8 fps Native): CPU yang membatasi, Native lebih halus gratis.
-- `play-uji.bat F S P I`: switch uji bug 20/12/2026 (juga di paket Larp-Navi):
+- `play-uji.bat F S P I B`: switch uji bug 20/12/2026 (juga di paket Larp-Navi):
   `F` FSR FG + perbaikan Larp-Navi (`LARP_FG_CAR_FIX`, `LARP_FG_CAR_SHADOW`, `LARP_FG_EDGE_FIX`, `LARP_FG_HUDLESS`) instead of XeSS-FG (smeared limbs, cars, minimap);
   `S` `LARP_AMBIENT_SPECULAR=0.35` (aspal basah pantulan milky white "sky");
   `P` `LARP_ALIAS_CLEAR_UAV=all` (foto HP atas noise dari texture pooled lain);
-  `I` `LARP_FG_SPIN_TAIL_US=1500` (pacer spin, opsional, AMER `d553490`).
+  `I` `LARP_FG_SPIN_TAIL_US=1500` (pacer spin, opsional, AMER `d553490`);
+  `B` `LARP_FG_FAST_FADE=0` (bandingkan tanpa fade bayangan/gerak cepat).
 
 **Hasil `play-uji.bat F S P` (20/12/2026, video `lari.mp4`, `nyetir mobil.mp4`, `galery foto.png`):**
 - `F` kept, now default `play.bat`: dengan FSR FG + perbaikan Larp-Navi mobil tidak lagi smear jadi blob dan limb runner hanya ghost ringan (XeSS-FG: limbs/cars smeared, white streaks by minimap).
@@ -146,6 +171,13 @@ Output: `dist\VIllow-<versi>\` + zip + `SHA256SUMS.txt`.
 
 **AMD/Intel:** FSR FG (2x) + MVFG (up to 6x) built-in. OptiScaler route untested.
 
+**Lossless Scaling vs VIllow:** Lossless Scaling (Steam) membuat frame dari gambar yang ditangkap dari layar (tanpa
+motion vector dan depth game), dengan multiplier 2x–20x dan mode adaptif ke refresh layar. Frame generation tidak
+menaikkan FPS asli, termasuk Lossless Scaling. VIllow sudah memakai idenya untuk gerak cepat (`LARP_FG_FAST_FADE`);
+FSR FG di dalam proses memakai motion vector dan depth game, jadi lebih akurat dan lebih ringan daripada overlay
+tangkapan layar. Multiplier >2x di kartu AMD hanya lewat MVFG (generator larp sendiri, sampai 6x), belum diuji di
+VIllow.
+
 ### Masalah yang diketahui
 - Foto galeri HP menunjukkan atas 1/3 sebagai coloured noise (bentuk gambar masih terlihat) — juga di paket Larp-Navi; bukan alias pool. Dalam investigasi.
 - `barriers::tests::compute_list_accepts_sanitized_enhanced_barriers_on_host_gpu` gagal di PC ini dgn/tanpa perubahan ini (list `Close` return `E_INVALIDARG` di proses test).
@@ -160,7 +192,7 @@ Output: `dist\VIllow-<versi>\` + zip + `SHA256SUMS.txt`.
 - Larp-Navi (github.com/kazin1898/Larp-Navi) — GPL-3.0-or-later.
 - VODKA (skuza-oss/VODKA) — GPL-3.0-or-later: FTZ/DAZ, silent-skip reverb.
 - AMER (github.com/MorizBrasco/amer) — GPL-3.0-or-later: FG pacer spin-tail, audio worker pools, XMA decoder tuning, XMA dual-worker, clzero loops, MFG Unlocker integration, XeSS FG fix, XeFG, XeLL, No-RT fixes, Reflex/Streamline audit.
-- larpcity commits: `0940e32`, `f538fc7`, `d553490`, `5467467`, `a5bb04c`, `19bda2e`, `6d2d5b5`, `d8c0d10`, `abffd38`, `f275d4f`, `441178b`, `66837f4`, `5617766`, `4f0dd24`, `c5f02f8`, `3c67d69`, `b2234fd`, `90f44c1` — GPL-3-0-or-later.
+- larpcity commits: `0940e32`, `f538fc7`, `d553490`, `5467467`, `a5bb04c`, `19bda2e`, `6d2d5b5`, `d8c0d10`, `abffd38`, `f275d4f`, `441178b`, `66837f4`, `5617766`, `4f0dd24`, `c5f02f8`, `3c67d69`, `b2234fd`, `90f44c1`, `0f104d9`, `a56e712`, `d1f425d`, `08d3ea9` — GPL-3-0-or-later.
 - Larp-Navi built-in: FastMesh, fat LTO, Opus buffer reuse, flight recorder, `LARP_SAMPLE`, `LARP_RECORD_TIMES`, `LARP_FED_MAPPED`, `LARP_TWIN_KEEP`, MeshEmu v16.9.
 - FidelityFX SDK v2.4.0 (MIT): FSR 3.1.6 FG / 4.0.2 DLL / 4.1.2 upscaler.
 - Intel XeSS SDK 3.0.2: `libxess` 2.0.2, `libxess_fg` 1.3.1, `libxell` 1.3.2.
@@ -184,15 +216,25 @@ with one goal: **make GTA VI (your own Xbox Series copy) playable on low and mid
 Reference PC: **Ryzen 5 2600** (6 core / 12 thread), **RX 5700 XT 8 GB** (RDNA 1: no mesh shaders, no ray tracing),
 16 GB DDR4-2667, 1366x768 display. On such PCs the game is **CPU-bound**.
 
-### Measured results (23/12/2026, same city route, 2× frame generation)
-Native game FPS (generated frames not counted), grouped by objects drawn per frame, only after all pipelines finished compiling:
+### Measured results (FSR 2× frame generation, FSR Native AA 1080p, Series S preset without cuts)
+Native game FPS (generated frames not counted), grouped by objects drawn per frame, only windows after all pipelines
+finished compiling. The 20/12 columns are the same city route; the 23/12 column is a 29-minute play session (mostly
+very dense city, 7,000–12,000 objects).
 
-| Objects per frame | Old VIllow (LumeGX 1.0.9) | Larp-Navi v16.7 | **VIllow (now)** |
+| Objects per frame | Old VIllow (LumeGX 1.0.9), 20/12 | Larp-Navi v16.7, 20/12 | **VIllow 23/12 evening** |
 |---|---|---|---|
-| 1,500–3,500 (light) | 19.0 fps | 20.0 fps | **18.4–19.7 fps** |
-| 3,500–4,500 | 14.7 fps | 16.9 fps | **15.6–17.1 fps** |
-| 4,500–5,500 | 13.5 fps | 16.1 fps | **15.7–15.8 fps** |
-| 5,500+ (dense city, rain, police) | 12.4 fps | 15.8 fps | **14.6–14.7 fps** |
+| 1,500–3,500 (light) | 19.0 fps | 20.0 fps | **18.2 fps** |
+| 3,500–4,500 | 14.7 fps | 16.9 fps | **17.5 fps** |
+| 4,500–5,500 | 13.5 fps | 16.1 fps | **15.4 fps** |
+| 5,500–7,000 | 12.4 fps (5,500+) | 15.8 fps (5,500+) | **14.4 fps** |
+| 7,000–9,000 | – | – | **13.0 fps** |
+| 9,000–12,000 | – | – | **12.1 fps** |
+
+On screen (2× FG) 21–24 pictures a second in the dense city, none late and left out. The 23/12 morning session
+(before the frame generation fixes actually ran) in the same groups: 15.2 / 14.4 / 13.3 fps for 5,500–7,000 /
+7,000–9,000 / 9,000–12,000; the −0.8 to −1.4 fps gap is not yet pinned down (different route, or the cost of the
+VIllow FG passes now really running; test with `play-uji.bat F B` = without the new fade). **The 25 fps native
+target is not reached**: the card is 78–86% busy, the Ryzen 5 2600 limits.
 
 ### What VIllow adds and fixes (as of 23/12/2026)
 
@@ -238,19 +280,34 @@ Native game FPS (generated frames not counted), grouped by objects drawn per fra
 - F9 panel: `VIllow` title row (pink of game logo).
 - F10 menu: `VILLOW SETTINGS` in every language.
 
-**Mods Support (new 23/12)**
-- **Mods** category in Settings launcher: toggle native mods (`LARP_NO_MODS`), pick mods folder, open folder, refresh list.
-- Supports `.dll`/`.asi` in `<game_dir>\mods` or custom via `LARP_MODS_DIR` / `villow.ini mods_dir`.
+**Frame generation fixes now used (23/12 evening)**
+- FSR 3.1's car, car-shadow and screen-edge passes (`fgcar`) were built since 20/12 but never swapped in when the FSR
+  context was made, so AMD's stock passes ran. `play.log` now says `FSR frame generation: VIllow passes swapped in`.
+- **Ghost and fast motion fade** (`LARP_FG_FAST_FADE`, on by default; idea as in Lossless Scaling): where the two real
+  frames disagree along the motion (hands, legs, a passing car) the generated picture takes the newer frame instead of
+  both half-transparent; motion over 10% of the screen width a frame shows the newer frame.
+
+**Processor (larpcity ports, GPL-3.0-or-later, same output)**
+- Directory slots marked per heap (`0f104d9`), copy pages inline (`a56e712`), guard removal without temporary lists
+  (`d1f425d`), copies before the card's work folded into the dirty-range list (`08d3ea9`).
+- Measured and **not used**: `LARP_SKIP_NORT_PROBES=1` with `LARP_OPT_SKIP_UNTOUCHED_LISTS=1` dropped 14 draws and 2
+  indirect executions a frame (ghost-looking hands and legs); both stay `0`.
+
+**Mods (as in VODKA, new 23/12)**
+- **Mods** category in the launcher's Settings: all mods on/off (`LARP_NO_MODS`), open the `mods` folder (next to
+  `larp.exe`, i.e. `bin\mods`), refresh, and each `.dll`/`.asi` on or off (off = renamed with `.off`). larp also reads
+  `%LOCALAPPDATA%\larp\mods`.
 
 **Scripts**
 - `build.bat`: release build (fat LTO, `-C target-cpu=x86-64-v3`) into `target\villow`, FidelityFX SDK fetched once, runtime files (Agility SDK, FSR, XeSS) copied from a Larp-Navi package, shader replacements from this build.
 - `play.bat`: daily play. Larp-Navi's "Series S NATIVO - Sem cortes" preset with v16.9 MeshEmu sizes, FSR Native AA at 1920x1080 (shown at 1366x768), FG 2x; cache, data and logs in `..\VIllow-data\villow`, log without colour codes and last five runs kept.
 - `play.bat` back to **FSR Native AA** (20/12/2026): with Quality the card went from ~94% to ~76% busy but frame rate did not rise (dense scenes 14.7 vs 15.8 fps Native): the processor is the limit, so Native's smoother picture costs nothing.
-- `play-uji.bat F S P I`: test switches for the bugs seen 20/12/2026 (also in the Larp-Navi package):
+- `play-uji.bat F S P I B`: test switches for the bugs seen 20/12/2026 (also in the Larp-Navi package):
   `F` FSR frame generation with Larp-Navi's FSR-only fixes (`LARP_FG_CAR_FIX`, `LARP_FG_CAR_SHADOW`, `LARP_FG_EDGE_FIX`, `LARP_FG_HUDLESS`) instead of XeSS-FG (smeared limbs, cars and minimap);
   `S` `LARP_AMBIENT_SPECULAR=0.35` (wet asphalt reflecting a milky white "sky");
   `P` `LARP_ALIAS_CLEAR_UAV=all` (phone photo with the top third noise from another pooled texture);
-  `I` `LARP_FG_SPIN_TAIL_US=1500` (pacer spin, optional, AMER `d553490`).
+  `I` `LARP_FG_SPIN_TAIL_US=1500` (pacer spin, optional, AMER `d553490`);
+  `B` `LARP_FG_FAST_FADE=0` (compare without the ghost/fast motion fade).
 
 **Results of `play-uji.bat F S P` (20/12/2026, videos `lari.mp4`, `nyetir mobil.mp4`, `galery foto.png`):**
 - `F` kept, now the default of `play.bat`: with FSR frame generation and Larp-Navi's FSR fixes the car no longer smears into a blob and the runner's limbs only ghost lightly (XeSS-FG: limbs and cars smeared, white streaks by the minimap).
@@ -303,6 +360,12 @@ Output: `dist\VIllow-<version>\` + zip + `SHA256SUMS.txt`.
 
 **AMD/Intel:** FSR FG (2x) and MVFG (up to 6x) are built in. OptiScaler route untested.
 
+**Lossless Scaling vs VIllow:** Lossless Scaling (Steam) generates frames from pictures captured off the screen
+(without the game's motion vectors and depth), 2x–20x with an adaptive mode to the display's refresh. No frame
+generation raises native FPS, Lossless Scaling included. VIllow uses its idea for fast motion (`LARP_FG_FAST_FADE`);
+in-process FSR FG uses the game's motion vectors and depth, more accurate and lighter than a screen-capture overlay.
+More than 2x on AMD cards only through MVFG (larp's own generator, up to 6x), not yet tested in VIllow.
+
 ### Known issues
 - Phone gallery photos show their top third as coloured noise in which the picture's shapes can still be seen (also in the Larp-Navi package); not the alias pool. Under investigation.
 - `barriers::tests::compute_list_accepts_sanitized_enhanced_barriers_on_host_gpu` fails on this PC with or without these changes (the list's `Close` returns `E_INVALIDARG` in the test process).
@@ -317,7 +380,7 @@ Output: `dist\VIllow-<version>\` + zip + `SHA256SUMS.txt`.
 - Larp-Navi (github.com/kazin1898/Larp-Navi) — GPL-3.0-or-later.
 - VODKA (skuza-oss/VODKA) — GPL-3.0-or-later: FTZ/DAZ, silent-skip reverb.
 - AMER (github.com/MorizBrasco/amer) — GPL-3.0-or-later: FG pacer spin-tail, audio worker pools, XMA decoder tuning, XMA dual-worker, clzero loops, MFG Unlocker integration, XeSS FG fix, XeFG, XeLL, No-RT fixes, Reflex/Streamline audit.
-- larpcity commits: `0940e32`, `f538fc7`, `d553490`, `5467467`, `a5bb04c`, `19bda2e`, `6d2d5b5`, `d8c0d10`, `abffd38`, `f275d4f`, `441178b`, `66837f4`, `5617766`, `4f0dd24`, `c5f02f8`, `3c67d69`, `b2234fd`, `90f44c1` — GPL-3-0-or-later.
+- larpcity commits: `0940e32`, `f538fc7`, `d553490`, `5467467`, `a5bb04c`, `19bda2e`, `6d2d5b5`, `d8c0d10`, `abffd38`, `f275d4f`, `441178b`, `66837f4`, `5617766`, `4f0dd24`, `c5f02f8`, `3c67d69`, `b2234fd`, `90f44c1`, `0f104d9`, `a56e712`, `d1f425d`, `08d3ea9` — GPL-3-0-or-later.
 - Larp-Navi built-in: FastMesh, fat LTO, Opus buffer reuse, flight recorder, `LARP_SAMPLE`, `LARP_RECORD_TIMES`, `LARP_FED_MAPPED`, `LARP_TWIN_KEEP`, MeshEmu v16.9.
 - FidelityFX SDK v2.4.0 (MIT): FSR 3.1.6 FG / 4.0.2 DLL / 4.1.2 upscaler.
 - Intel XeSS SDK 3.0.2: `libxess` 2.0.2, `libxess_fg` 1.3.1, `libxell` 1.3.2.
