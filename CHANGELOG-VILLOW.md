@@ -23,6 +23,10 @@ with the card about 94% busy, while LumeGX at 1280x720 left the card about 63% b
   every copy's id (`memory`, `0f104d9`), a copy's pages inline (`a56e712`), guard removal without temporary lists
   (`watch`, `d1f425d`), copies before the card's work folded into the dirty-range list when they touch other
   resources (`host::card_before`, `08d3ea9`).
+- **"Lossless Scaling" frame generator** (`frame_generator=lossless`, `LARP_FRAME_GENERATOR=lossless`, F10 and the
+  launcher's Frame generation row): larp's own MVFG with at least two generated to each frame of the title (3x), as
+  Lossless Scaling's multi-frame mode; more when `frame_generation` asks more. Smoother on screen, does not raise the
+  native rate; FSR 2x stays the default.
 - **Launcher: Mods category** (as in VODKA): mods on/off (`LARP_NO_MODS`), open the `mods` folder next to larp.exe,
   refresh, and each `.dll`/`.asi` on or off (renamed to `.off`).
 - Measured and not used: `LARP_SKIP_NORT_PROBES=1` with `LARP_OPT_SKIP_UNTOUCHED_LISTS=1` dropped 14 draws and 2

@@ -306,6 +306,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "3" => Some(3.0),
             "4" => Some(4.0),
             "5" if s.target == Target::FrameGenerator => Some(5.0),
+            "6" if s.target == Target::FrameGenerator => Some(6.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -416,7 +417,7 @@ fn env_values(s: &Setting) -> String {
         Target::UpscalerScale => format!("{}, or a number from 0.33 to 1", names()),
         Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
         Target::Upscaler => format!("{}, or 0 to 4", names()),
-        Target::FrameGenerator => format!("{}, or 1 to 5", names()),
+        Target::FrameGenerator => format!("{}, or 1 to 6", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
@@ -508,6 +509,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "lossless" => Some("menu.choice.lossless"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())

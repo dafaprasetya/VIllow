@@ -58,6 +58,9 @@ sibuk, Ryzen 5 2600 yang membatasi.
   beda di dua frame asli sepanjang arah gerak (tangan, kaki, mobil lewat) diambil dari frame terbaru, bukan dua-duanya
   setengah transparan; gerak lebih dari 10% lebar layar per frame memakai frame terbaru. Latar diam tetap
   diinterpolasi.
+- **Pilihan "Lossless Scaling"** di Frame generation (launcher dan F10, `LARP_FRAME_GENERATOR=lossless`): MVFG
+  (generator larp sendiri) minimal 3x, seperti mode multi-frame Lossless Scaling. Lebih halus di layar (±13 fps asli
+  → ±39 gambar/detik), artefak bisa lebih banyak, FPS asli tidak naik. Default tetap FSR 2x.
 - History reset setelah gap panjang untuk FSR juga (larpcity `0940e32`, GPL-3.0-or-later): gap melewati `LARP_FG_GAP_INTERVALS` interval biasa (default 3, coba 2 untuk hitch 100–150 ms) memulai history generator lagi, tidak interpolasi melintasi gap.
 - Present parts FG diukur dengan `LARP_CARD_TIMES` (larpcity `f538fc7`).
 - **Pacer spin tail** opsional sebelum tiap gambar (`LARP_FG_SPIN_TAIL_US`, default 0 = mati; AMER `d553490`): pacer bisa *spin* tanpa kunci microseconds terakhir sebelum present, jadi present tidak telat oleh latency timer Windows (sering 1 ms atau lebih). Bisa `1500` uji jika ada core sisa; bandingkan baris `frame generation shown:`. Tidak dipakai XeSS-FG.
@@ -175,8 +178,8 @@ Output: `dist\VIllow-<versi>\` + zip + `SHA256SUMS.txt`.
 motion vector dan depth game), dengan multiplier 2x–20x dan mode adaptif ke refresh layar. Frame generation tidak
 menaikkan FPS asli, termasuk Lossless Scaling. VIllow sudah memakai idenya untuk gerak cepat (`LARP_FG_FAST_FADE`);
 FSR FG di dalam proses memakai motion vector dan depth game, jadi lebih akurat dan lebih ringan daripada overlay
-tangkapan layar. Multiplier >2x di kartu AMD hanya lewat MVFG (generator larp sendiri, sampai 6x), belum diuji di
-VIllow.
+tangkapan layar. Multiplier >2x di kartu AMD lewat MVFG (generator larp sendiri, sampai 6x): pilihan **Lossless
+Scaling** (3x) di launcher dan F10.
 
 ### Masalah yang diketahui
 - Foto galeri HP menunjukkan atas 1/3 sebagai coloured noise (bentuk gambar masih terlihat) — juga di paket Larp-Navi; bukan alias pool. Dalam investigasi.
@@ -286,6 +289,9 @@ target is not reached**: the card is 78–86% busy, the Ryzen 5 2600 limits.
 - **Ghost and fast motion fade** (`LARP_FG_FAST_FADE`, on by default; idea as in Lossless Scaling): where the two real
   frames disagree along the motion (hands, legs, a passing car) the generated picture takes the newer frame instead of
   both half-transparent; motion over 10% of the screen width a frame shows the newer frame.
+- **"Lossless Scaling" choice** in Frame generation (launcher and F10, `LARP_FRAME_GENERATOR=lossless`): MVFG (larp's
+  own generator) at least 3x, like Lossless Scaling's multi-frame mode. Smoother on screen (~13 native fps → ~39
+  pictures a second), possibly more artifacts, native FPS does not rise. FSR 2x stays the default.
 
 **Processor (larpcity ports, GPL-3.0-or-later, same output)**
 - Directory slots marked per heap (`0f104d9`), copy pages inline (`a56e712`), guard removal without temporary lists
@@ -364,7 +370,8 @@ Output: `dist\VIllow-<version>\` + zip + `SHA256SUMS.txt`.
 (without the game's motion vectors and depth), 2x–20x with an adaptive mode to the display's refresh. No frame
 generation raises native FPS, Lossless Scaling included. VIllow uses its idea for fast motion (`LARP_FG_FAST_FADE`);
 in-process FSR FG uses the game's motion vectors and depth, more accurate and lighter than a screen-capture overlay.
-More than 2x on AMD cards only through MVFG (larp's own generator, up to 6x), not yet tested in VIllow.
+More than 2x on AMD cards through MVFG (larp's own generator, up to 6x): the **Lossless Scaling** choice (3x) in the
+launcher and F10.
 
 ### Known issues
 - Phone gallery photos show their top third as coloured noise in which the picture's shapes can still be seen (also in the Larp-Navi package); not the alias pool. Under investigation.

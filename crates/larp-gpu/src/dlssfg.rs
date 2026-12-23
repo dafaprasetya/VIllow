@@ -282,17 +282,19 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Intel XeSS;
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Intel XeSS,
+/// 6 "Lossless Scaling" = MVFG at least 3x;
 /// `None`: the default, DLSS where it can generate, else FSR), from any
 /// thread at any time; taken at the title's next present. XeSS is a swap
 /// chain made at the game's start ([`crate::xefg`]): picked, it generates
 /// from the next start, and MVFG generates until then or where it fails.
 pub fn ask_generator(which: Option<u32>) {
     crate::xefg::pick(which == Some(5));
+    LOSSLESS.store(which == Some(6), Relaxed);
     ASKED_GENERATOR.store(
         match which {
             Some(n @ (1..=4)) => n,
-            Some(5) => 3,
+            Some(5 | 6) => 3,
             _ => 0,
         },
         Relaxed,
@@ -340,6 +342,7 @@ pub fn status() -> String {
         match generator {
             Generator::Dlss => larp_core::i18n::format("status.fg_dlss_active", &[&count, &(count + 1)]),
             Generator::Fsr => larp_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
+            Generator::Mvfg if lossless() => larp_core::i18n::format("status.fg_lossless_active", &[&count, &(count + 1)]),
             Generator::Mvfg => larp_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
             Generator::Ditto => larp_core::i18n::format("status.fg_ditto_active", &[&count, &(count + 1)]),
         }
@@ -366,9 +369,23 @@ fn fsr_version() -> String {
     })
 }
 
-/// What was asked for.
+/// What was asked for: with "Lossless Scaling" asked for, at least 3x.
 fn asked() -> u32 {
-    ASKED.load(Relaxed)
+    lossless_count(ASKED.load(Relaxed), LOSSLESS.load(Relaxed))
+}
+
+/// "Lossless Scaling" (VIllow): MVFG, the layer's own generator, at least two generated to each of the title's
+/// frames (3x), as Lossless Scaling's multi-frame mode; more when more is asked. Off stays off.
+static LOSSLESS: AtomicBool = AtomicBool::new(false);
+
+/// The count asked for, raised to 3x when `lossless` and frame generation is on.
+fn lossless_count(asked: u32, lossless: bool) -> u32 {
+    if lossless && asked != 0 { asked.max(2).min(MOST_GENERATED) } else { asked }
+}
+
+/// "Lossless Scaling" is the generator asked for.
+pub fn lossless() -> bool {
+    LOSSLESS.load(Relaxed)
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -2268,6 +2285,16 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
 /// `result`.
 fn evaluation_failure(result: u32) -> String {
     format!("an evaluation returned {}", result_text(result))
+}
+
+#[cfg(test)]
+#[test]
+fn lossless_scaling_asks_at_least_3x_and_keeps_off() {
+    assert_eq!(lossless_count(0, true), 0);
+    assert_eq!(lossless_count(1, true), 2);
+    assert_eq!(lossless_count(3, true), 3);
+    assert_eq!(lossless_count(9, true), MOST_GENERATED);
+    assert_eq!(lossless_count(1, false), 1);
 }
 
 #[cfg(test)]
