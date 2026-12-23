@@ -60,8 +60,10 @@ sibuk, Ryzen 5 2600 yang membatasi.
   setengah transparan; gerak lebih dari 10% lebar layar per frame memakai frame terbaru. Latar diam tetap
   diinterpolasi.
 - **Pilihan "Lossless Scaling"** di Frame generation (launcher dan F10, `LARP_FRAME_GENERATOR=lossless`): MVFG
-  (generator larp sendiri) minimal 3x, seperti mode multi-frame Lossless Scaling. Lebih halus di layar (±13 fps asli
-  → ±39 gambar/detik), artefak bisa lebih banyak, FPS asli tidak naik. Default tetap FSR 2x.
+  (generator larp sendiri) minimal 3x, seperti mode multi-frame Lossless Scaling. Uji user 24-12: layar 32–38
+  gambar/detik, tapi FPS asli di kota padat turun 13,7 → 10,8 fps dan kontrol terasa telat/patah (interpolasi selalu
+  menahan satu frame asli, ±90 ms di 11 fps). Nyaman bila FPS asli ±30 ke atas; dibiarkan sebagai opsi, default tetap
+  FSR 2x.
 - History reset setelah gap panjang untuk FSR juga (larpcity `0940e32`, GPL-3.0-or-later): gap melewati `LARP_FG_GAP_INTERVALS` interval biasa (default 3, coba 2 untuk hitch 100–150 ms) memulai history generator lagi, tidak interpolasi melintasi gap.
 - Present parts FG diukur dengan `LARP_CARD_TIMES` (larpcity `f538fc7`).
 - **Pacer spin tail** opsional sebelum tiap gambar (`LARP_FG_SPIN_TAIL_US`, default 0 = mati; AMER `d553490`): pacer bisa *spin* tanpa kunci microseconds terakhir sebelum present, jadi present tidak telat oleh latency timer Windows (sering 1 ms atau lebih). Bisa `1500` uji jika ada core sisa; bandingkan baris `frame generation shown:`. Tidak dipakai XeSS-FG.
@@ -297,8 +299,10 @@ target is not reached**: the card is 78–86% busy, the Ryzen 5 2600 limits.
   frames disagree along the motion (hands, legs, a passing car) the generated picture takes the newer frame instead of
   both half-transparent; motion over 10% of the screen width a frame shows the newer frame.
 - **"Lossless Scaling" choice** in Frame generation (launcher and F10, `LARP_FRAME_GENERATOR=lossless`): MVFG (larp's
-  own generator) at least 3x, like Lossless Scaling's multi-frame mode. Smoother on screen (~13 native fps → ~39
-  pictures a second), possibly more artifacts, native FPS does not rise. FSR 2x stays the default.
+  own generator) at least 3x, like Lossless Scaling's multi-frame mode. Player test 24/12: 32–38 pictures a second on
+  screen, but native FPS in the dense city drops 13.7 → 10.8 fps and controls feel late and choppy (interpolation
+  always holds one real frame back, ~90 ms at 11 fps). Comfortable from ~30 native FPS up; kept as an option, FSR 2x
+  stays the default.
 
 **Processor (larpcity ports, GPL-3.0-or-later, same output)**
 - Directory slots marked per heap (`0f104d9`), copy pages inline (`a56e712`), guard removal without temporary lists

@@ -26,8 +26,9 @@ with the card about 94% busy, while LumeGX at 1280x720 left the card about 63% b
   resources (`host::card_before`, `08d3ea9`).
 - **"Lossless Scaling" frame generator** (`frame_generator=lossless`, `LARP_FRAME_GENERATOR=lossless`, F10 and the
   launcher's Frame generation row): larp's own MVFG with at least two generated to each frame of the title (3x), as
-  Lossless Scaling's multi-frame mode; more when `frame_generation` asks more. Smoother on screen, does not raise the
-  native rate; FSR 2x stays the default.
+  Lossless Scaling's multi-frame mode; more when `frame_generation` asks more. Player test 24/12: 32–38 pictures a
+  second, but the native rate in the dense city fell 13.7 → 10.8 fps and controls felt late (one real frame held back,
+  ~90 ms at 11 fps); kept as an option, FSR 2x stays the default.
 - **Launcher: villow.env no longer locks a Settings row**: a variable a row sets (resolution, upscaler, frame
   generation, densities, folders, ...) is taken into the row once and its line in villow.env is commented out; such
   a line added again is not given to larp, so the launcher and the F10 menu always change these settings.
