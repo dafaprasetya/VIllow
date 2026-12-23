@@ -107,6 +107,11 @@ sibuk, Ryzen 5 2600 yang membatasi.
 - Diukur dan **tidak dipakai**: `LARP_SKIP_NORT_PROBES=1` + `LARP_OPT_SKIP_UNTOUCHED_LISTS=1` membuang 14 draw dan 2
   indirect per frame (tangan/kaki seperti hantu); keduanya tetap `0`.
 
+**Launcher tanpa kunci villow.env (23-12)**
+- Baris Pengaturan tidak lagi dikunci `villow.env`: variabel yang punya baris di launcher (resolusi, upscaler, frame
+  generation, kepadatan, folder, dll.) diambil sekali ke Pengaturan, lalu barisnya di `villow.env` dijadikan komentar.
+  Setelah itu launcher dan menu F10 selalu bisa mengubahnya.
+
 **Mods (seperti VODKA, baru 23-12)**
 - Kategori **Mods** di Settings launcher: semua mod nyala/mati (`LARP_NO_MODS`), buka folder `mods` (di samping
   `larp.exe`, yaitu `bin\mods`), refresh daftar, dan tiap file `.dll`/`.asi` nyala/mati (dimatikan = diberi akhiran
@@ -298,6 +303,11 @@ target is not reached**: the card is 78–86% busy, the Ryzen 5 2600 limits.
   (`d1f425d`), copies before the card's work folded into the dirty-range list (`08d3ea9`).
 - Measured and **not used**: `LARP_SKIP_NORT_PROBES=1` with `LARP_OPT_SKIP_UNTOUCHED_LISTS=1` dropped 14 draws and 2
   indirect executions a frame (ghost-looking hands and legs); both stay `0`.
+
+**Launcher without villow.env locks (23/12)**
+- Settings rows are no longer locked by `villow.env`: a variable a launcher row sets (resolution, upscaler, frame
+  generation, densities, folders, ...) is taken into the row once and its `villow.env` line is commented out; from
+  then on the launcher and the F10 menu always change it.
 
 **Mods (as in VODKA, new 23/12)**
 - **Mods** category in the launcher's Settings: all mods on/off (`LARP_NO_MODS`), open the `mods` folder (next to
