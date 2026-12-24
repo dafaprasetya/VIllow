@@ -574,11 +574,15 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     }
     // Rows in order at the item's pitch, which its getter reads with; a
     // pitch the host's copy cannot write is said, and the host's taken.
+    let host_pitch = footprint.Footprint.RowPitch;
     if pitch >= footprint.Footprint.RowPitch && pitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) {
         footprint.Footprint.RowPitch = pitch;
     } else {
         add(ITEM_PITCH, 1);
         once!(pitch, host = footprint.Footprint.RowPitch, "a readback item's row pitch is not one the host's copy can write: its block's rows are at the host's");
+    }
+    if crate::poolheap::photo_trace() {
+        trace_item(this, &copy, &d, (level, slice, subresource), (pitch, host_pitch), &footprint, rows, size);
     }
     let bytes = u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1));
     let block = Block::make(bytes.max(u64::from(size))).ok_or("no read-back buffer")?;
@@ -588,6 +592,68 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     add(ITEMS, 1);
     kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows });
     Ok(data)
+}
+
+/// Items said by [`trace_item`] since the start.
+static ITEMS_TRACED: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_PHOTO_TRACE=1` (`crate::poolheap::photo_trace`): a readback item
+/// over a texture the card writes (the phone's photos and their thumbnails,
+/// the capture target) said at the info level, the first 64: the texture
+/// on the console (description, layout: plain or swizzled, row pitch) and
+/// on the host (description, whether it lies in the alias pool's shared
+/// heap, and what the layout puts over it there, `crate::poolheap::describe`),
+/// and the block's rows. What the next session's log needs to tell a
+/// texture another one overwrites on the host (the alias pool) from a
+/// copy read with the wrong rows.
+#[allow(clippy::too_many_arguments)]
+fn trace_item(
+    this: crate::object::This,
+    copy: &HostTexture,
+    d: &D3D12_RESOURCE_DESC,
+    (level, slice, subresource): (u32, u32, u32),
+    (pitch, host_pitch): (u32, u32),
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    size: u32,
+) {
+    let nth = ITEMS_TRACED.fetch_add(1, Relaxed) + 1;
+    if nth > 64 {
+        return;
+    }
+    let console = crate::resource::texture_memory(this);
+    let address = console.map_or(0, |(at, _)| at as usize);
+    let layout = console.and_then(|(_, desc)| {
+        let texture = crate::resource::texture_layout(&desc)?;
+        let plane = texture.planes.first()?;
+        let mip = plane.layout.mips.first()?;
+        Some((plane.layout.desc.swizzle.0, u64::from(mip.pitch) * u64::from(plane.layout.desc.element_bytes)))
+    });
+    let pooled = crate::poolheap::pooled(&copy.texture);
+    let place = crate::poolheap::describe(address);
+    tracing::info!(
+        nth,
+        console = ?console.map(|(_, desc)| desc),
+        address = format_args!("{address:#x}"),
+        console_swizzle_and_row_bytes = ?layout,
+        host = format_args!(
+            "{}x{}x{} mips {} format {} flags {:#x}",
+            d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0
+        ),
+        level,
+        slice,
+        subresource,
+        item_pitch = pitch,
+        host_pitch,
+        block_pitch = footprint.Footprint.RowPitch,
+        rows,
+        size,
+        card_wrote = crate::resource::host_wrote(this),
+        title_fills = crate::resource::title_fills(this),
+        in_shared_alias_heap = pooled,
+        place = place.as_deref().unwrap_or("memory of its own (not placed in the alias pool's shared heap)"),
+        "photo trace: a readback item over a texture the card writes (the first 64 said)"
+    );
 }
 
 /// The title records its copy of an item's level at the item's

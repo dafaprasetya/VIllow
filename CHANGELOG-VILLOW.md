@@ -10,6 +10,56 @@ Why this base (20/12/2026, same save and route, frame generation 2x): in the den
 Larp-Navi v16.7 ran 15.8 fps against 12.4 for VIllow on LumeGX 1.0.9-beta1, rendering 1080p natively (FSR Native AA)
 with the card about 94% busy, while LumeGX at 1280x720 left the card about 63% busy and the processor bound.
 
+## 24/12/2026: phone photo / regions investigation (1.1.2 candidate)
+Two open bugs, also in the original Larp-Navi package: the phone gallery's photos show coloured noise over their top
+part with the photo's shapes still seen through it (`SCREENSHOT\galery foto.png`, `foto terlihat aneh.png`), and
+every session logs about 20 `larp_gpu::regions` errors. Nothing is changed by default; two switches, off by default:
+- **`LARP_PHOTO_TRACE=1`** (diagnostics): the readback items the title makes over textures the card writes (the
+  phone's photos and thumbnails go through `xmem_readback_item_alloc_dest_q` -> `copyback::buffers::item_block`) are
+  said with their console layout, host description, row pitches, and where the texture lies in the alias pool's
+  shared heap and what is placed over it there; each alias pool layout says how many of its overlaps on the host have
+  no byte in common on the console.
+- **`LARP_ALIAS_STRICT=1`** (A/B): the alias pool's members overlap on the host only where the title has them share
+  bytes of a physical page, not merely a 64 KiB page (`poolheap::touch_same_bytes`, `sharing`, `pack`; unit tests).
+  Costs card memory.
+- `play-uji.bat T` sets `LARP_PHOTO_TRACE=1`, `A` sets `LARP_ALIAS_STRICT=1`, `N` sets the existing
+  `LARP_ALIAS_SHARE=0` (no sharing at all, about 1 GB more on the card; now documented); they combine (`F T N`).
+
+What is proven:
+- The noise is in the picture the phone shows: a band of fine colour dots with the photo's shapes behind it, ending
+  in a ramp of about 15 screen rows at roughly 40-45% of the photo's height (screen rows 261-372 of 255-505 in
+  `galery foto.png`, taken on a LarpCity dev build); the rest of the photo is right.
+  A wrong row pitch (simulated) shears the whole picture instead, so the photo is not read with wrong rows.
+- The phone's readback items over card-written textures get a block of the layer's rows at the item's pitch
+  (`apps/larp/src/hooks.rs` `readback_dest`); the warning for a pitch the host cannot write and the one for a layout
+  whose rows differ from the pitch were never logged in any of the 12 logs kept (whether the gallery was opened in
+  those sessions is not known).
+- On this card (budget 7.1-7.4 GB, under 10 GB) the alias pool shares memory (`cardmem::share_pool`), and the packing
+  lets two members overlap wherever the title's memory of both reaches one physical page, even when their parts of
+  the page do not meet (`poolheap::lay_out` before this change). `LARP_ALIAS_CLEAR_UAV=all` (tried 20/12) only clears
+  what a member is left with when it is taken into use; it cannot help a member overwritten while still in use.
+- The `regions` errors come in one burst within a second at the first frames of a world load, right after the
+  write-combined heap's buffers are taken (`taken in frame 3001` in a burst at frames 3003-3011; the same at frames
+  2602, 3530, 3500, 4377, 28868 in the other logs), from the page directory's copy lookup (`memory.rs:397`) and from
+  refreshes of a window's copy (`shadow.rs:3322` `Shadow::copy` -> `host::copy_mapped`), over 0x95b250000-0x95d3c0000.
+  They come as the world's first frames are drawn (the 5 s line before has 12 draws a frame, the one after 2,018),
+  so the burst is not the phone; play.log of 24/12 has one more, at frame 4430 (`memory.rs:397`, a buffer taken in
+  frame 2555), not tied to anything the log names.
+
+Hypothesis (not proven): the photo, or a target it is drawn from, is a member of the alias pool that another member
+is placed over on the host, so a later pass overwrites its top part there. On the console two members that share a
+page touch only the bytes they share (none, for members that only meet inside a page); on the host the packing puts
+one over as much of the other as it fits. The title's barrier that puts page sharers back to undefined does not
+mean it stops reading the other one. The band of noise with the photo's own shapes behind it fits another target of
+the same scene written over part of the photo. Test order for the player: `play-uji.bat F T` (take a new photo,
+open it in the gallery), then `F T N`: a clean new photo with `N` proves the shared pool; then `F T A` says whether
+the strict rule is enough. The `photo trace` lines name what is over the photo's texture on the host.
+Considered and not used: VODKA `0baee1c` (non-16:9 phone photo pitch, RDNA #118, GPL-3.0-or-later) hooks the three
+`LinearLayout` readers of the photo export and JPEG paths; its issue is a photo with rows at another pitch than the
+item's, which shears the whole photo, not its top part, and VIllow's item blocks already take the item's pitch.
+larpcity `add8d78` (readback upload snapshots under a seqlock) is for `copyback::readbacks`, which these items do
+not use. larpcity `19bda2e` (ported 22/12) is not yet checked against the photos.
+
 ## 24/12/2026: larpcity processor ports (1.1.2 candidates)
 Ported by hand from larpcity (git.larpcity.xyz/larpcity/larp), GPL-3.0-or-later. **The FPS effect is not yet
 measured** (no game session yet).

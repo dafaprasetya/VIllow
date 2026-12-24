@@ -10,6 +10,10 @@ rem   S  pantulan "langit" tanpa ray tracing lebih redup: LARP_AMBIENT_SPECULAR=
 rem      untuk aspal basah yang putih susu
 rem   P  LARP_ALIAS_CLEAR_UAV=all: texture alias pool yang dibuang game di-clear juga lewat UAV,
 rem      untuk foto HP yang rusak sepertiga atas
+rem   T  LARP_PHOTO_TRACE=1: log foto HP (item readback) + tumpukan alias pool, untuk melacak foto rusak
+rem   A  LARP_ALIAS_STRICT=1: anggota alias pool hanya ditumpuk di host bila berbagi byte (bukan hanya
+rem      halaman 64 KiB) di konsol; makan VRAM lebih, uji A/B foto HP
+rem   N  LARP_ALIAS_SHARE=0: alias pool tidak berbagi memori sama sekali (VRAM +~1 GB), uji pembuktian foto HP
 rem Catatan: setelan yang berbeda dari run sebelumnya membuat larp menyusun ulang daftar pipeline
 rem (loading lebih lama sekali, shader tidak dikompilasi ulang).
 
@@ -49,12 +53,30 @@ if /i "%~1"=="B" (
   shift
   goto next
 )
-echo Huruf tidak dikenal: %~1. Pakai F, S, P, I dan/atau B. 1>&2
+if /i "%~1"=="T" (
+  set "LARP_PHOTO_TRACE=1"
+  set "MODES=%MODES% T"
+  shift
+  goto next
+)
+if /i "%~1"=="A" (
+  set "LARP_ALIAS_STRICT=1"
+  set "MODES=%MODES% A"
+  shift
+  goto next
+)
+if /i "%~1"=="N" (
+  set "LARP_ALIAS_SHARE=0"
+  set "MODES=%MODES% N"
+  shift
+  goto next
+)
+echo Huruf tidak dikenal: %~1. Pakai F, S, P, I, B, T, A dan/atau N. 1>&2
 exit /b 2
 
 :run
 if not defined MODES (
-  echo Pakai: play-uji.bat F S P I B  ^(satu atau lebih huruf^) 1>&2
+  echo Pakai: play-uji.bat F S P I B T A N  ^(satu atau lebih huruf^) 1>&2
   exit /b 2
 )
 title VIllow uji:%MODES%

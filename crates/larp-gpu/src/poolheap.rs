@@ -48,6 +48,23 @@
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
 //!
+//! **Sharing a page is not sharing bytes** (VIllow, 24/12/2026). Pages are
+//! 64 KiB: two members whose title memory meets inside one page (one ends
+//! where the next begins) "share" it although the console never has them
+//! touch the same byte, and the packing above then lets the host place one
+//! anywhere over the other, its start over the other's start included. A
+//! pass that writes the one then overwrites what the other holds on the
+//! host and never on the console. [`strict`] (`LARP_ALIAS_STRICT=1`, off by
+//! default) lets two members overlap here only where the title has them
+//! share bytes of a physical page ([`touch_same_bytes`]); every layout
+//! counts the overlaps that have no byte in common on the console, said at
+//! the info level with [`photo_trace`] (`LARP_PHOTO_TRACE=1`) or `strict`.
+//! (Members that do share some bytes may still be placed wholly over each
+//! other, as before: `LARP_ALIAS_SHARE=0` gives every member memory of its
+//! own, the test that says whether the pool is to blame at all.)
+//! A hypothesis for the phone gallery's photos with noise over their top
+//! part, not proven: see `CHANGELOG-VILLOW.md`, 24/12/2026.
+//!
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
 //! lock of `crate::shadow`'s held. Under it only the reservations' lock
@@ -94,6 +111,9 @@ struct Place {
     heap: usize,
     offset: u64,
     desc: D3D12_RESOURCE_DESC,
+    /// Its bytes in the heap, and the end of its title memory ([`describe`]).
+    size: u64,
+    end: usize,
 }
 
 /// A reservation's layout.
@@ -107,6 +127,9 @@ struct Layout {
     /// Expired view keys from released members of this layout, cleared from
     /// shader-visible descriptor slots after a frame reset so superseded heaps drop.
     released: Vec<u64>,
+    /// Pairs of members (their addresses, lower first) that overlap on the
+    /// host with no byte of title memory in common on the console.
+    page_only: HashSet<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -250,6 +273,211 @@ pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
 /// A placement the host refused: the caller made the copy on its own.
 pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
+}
+
+/// Whether a default-off switch's value turns it on: `1` or `on`, trimmed
+/// (a `.cmd`'s `set X=1 ` keeps the space).
+fn switch_on(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
+}
+
+/// A default-off switch, read once and said once when on.
+fn opt_in(cell: &std::sync::OnceLock<bool>, var: &str, what: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = switch_on(std::env::var(var).ok().as_deref());
+        if on {
+            tracing::info!("{what} ({var}=1)");
+        }
+        on
+    })
+}
+
+/// `LARP_ALIAS_STRICT=1`: members of the alias pool overlap on the host only
+/// where the title has them share bytes of a physical page, not merely a
+/// page ([`touch_same_bytes`]; module comment). Off by default: it costs
+/// card memory (the layout line says how much is held) and is not yet
+/// shown to change what the player sees.
+pub(crate) fn strict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    opt_in(
+        &ON,
+        "LARP_ALIAS_STRICT",
+        "alias pool: members overlap on the host only where the title has them share bytes of a page, not merely a page",
+    )
+}
+
+/// `LARP_PHOTO_TRACE=1`: the alias pool's layouts and their overlaps with
+/// no byte in common on the console are said at the info level, and so is
+/// each readback item over a texture the card writes (the phone's photos,
+/// `crate::copyback::buffers::item_block`), with where its texture lies on
+/// the host and what overlaps it there ([`describe`]). Off by default.
+pub(crate) fn photo_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    opt_in(
+        &ON,
+        "LARP_PHOTO_TRACE",
+        "photo trace: alias pool overlaps and readback items said at the info level",
+    )
+}
+
+/// Whether members at `a` and `b` (their title memory, `[start, end)`) touch
+/// the same bytes of a physical page they both reach, `a` through the
+/// virtual page at `va_a`, `b` through `va_b`: their parts of the page, by
+/// offset in it, meet. Two members whose memory meets inside one virtual
+/// page (one ends where the next begins) share that page and no byte of it.
+fn touch_same_bytes(a: (usize, usize), va_a: usize, b: (usize, usize), va_b: usize) -> bool {
+    let part = |(start, end): (usize, usize), va: usize| {
+        let from = start.max(va).saturating_sub(va);
+        let to = end.min(va.saturating_add(PAGE)).saturating_sub(va);
+        (from, to)
+    };
+    let (a0, a1) = part(a, va_a);
+    let (b0, b1) = part(b, va_b);
+    a0 < a1 && b0 < b1 && a0 < b1 && b0 < a1
+}
+
+/// Which members share title memory through a physical page: by page
+/// (`[i][j]`: some physical page is under both) and by bytes (and they
+/// touch the same bytes of it, [`touch_same_bytes`]). `groups`: for each
+/// physical page, the members under it with the virtual page each reaches
+/// it through; `ranges`: each member's title memory.
+fn sharing<'a>(
+    ranges: &[(usize, usize)],
+    groups: impl Iterator<Item = &'a [(usize, usize)]>,
+) -> (Vec<Vec<bool>>, Vec<Vec<bool>>) {
+    let n = ranges.len();
+    let mut page = vec![vec![false; n]; n];
+    let mut bytes = vec![vec![false; n]; n];
+    for there in groups {
+        for &(i, va_i) in there {
+            for &(j, va_j) in there {
+                if i == j {
+                    continue;
+                }
+                page[i][j] = true;
+                if !bytes[i][j] && touch_same_bytes(ranges[i], va_i, ranges[j], va_j) {
+                    bytes[i][j] = true;
+                }
+            }
+        }
+    }
+    (page, bytes)
+}
+
+/// One member to pack: its bytes, alignment and heap.
+#[derive(Clone, Copy)]
+struct Packed {
+    size: u64,
+    alignment: u64,
+    heap: usize,
+}
+
+/// The packing (module comment): largest first (then by `keys`, the
+/// members' addresses), each at the lowest offset of its heap (0, or the
+/// end of one placed) where everything placed that it would overlap shares
+/// with it (`shares`). The offsets, and what each heap holds: `(from, to,
+/// member)`.
+fn pack(ones: &[Packed], keys: &[usize], heaps_n: usize, shares: &[Vec<bool>]) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
+    let mut order: Vec<usize> = (0..ones.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), keys[i]));
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+    let mut offsets = vec![0u64; ones.len()];
+    for &i in &order {
+        let one = ones[i];
+        let there = &mut placed[one.heap];
+        let at = ends[one.heap]
+            .iter()
+            .map(|&end| end.next_multiple_of(one.alignment))
+            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
+            .unwrap_or(0);
+        offsets[i] = at;
+        there.push((at, at + one.size, i));
+        let end = at + one.size;
+        let ends = &mut ends[one.heap];
+        if let Err(spot) = ends.binary_search(&end) {
+            ends.insert(spot, end);
+        }
+    }
+    (offsets, placed)
+}
+
+/// The pairs that overlap on the host (`placed`, [`pack`]) with no byte in
+/// common on the console (`bytes`, [`sharing`]): `(i, j, bytes overlapped)`,
+/// `i < j`; and how many pairs overlap on the host in all.
+fn page_only_overlaps(placed: &[Vec<(u64, u64, usize)>], bytes: &[Vec<bool>]) -> (Vec<(usize, usize, u64)>, usize) {
+    let mut out = Vec::new();
+    let mut all = 0;
+    for there in placed {
+        for (n, &(f1, t1, i)) in there.iter().enumerate() {
+            for &(f2, t2, j) in &there[n + 1..] {
+                if f1 < t2 && f2 < t1 {
+                    all += 1;
+                    if !bytes[i][j] {
+                        out.push((i.min(j), i.max(j), t1.min(t2) - f1.max(f2)));
+                    }
+                }
+            }
+        }
+    }
+    (out, all)
+}
+
+/// A description's words for the trace: dimension, size, format, flags.
+fn words(d: &D3D12_RESOURCE_DESC) -> String {
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        format!("buffer {:#x}", d.Width)
+    } else {
+        format!(
+            "texture {}x{}x{} mips {} format {} flags {:#x}",
+            d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0
+        )
+    }
+}
+
+/// Where the host copy of the alias pool's member at `address` lies, and
+/// what else the layout puts over it there, each said with whether the
+/// console has the two touch the same bytes (for [`photo_trace`]). `None`:
+/// not a member of a layout of the pool's current placement (memory of its
+/// own: sharing off, made after the layout, or not in the pool).
+pub(crate) fn describe(address: usize) -> Option<String> {
+    let range = crate::regions::pool_range_of(address)?;
+    let placement = crate::regions::pool_placements();
+    let g = state();
+    let s = g.as_ref()?;
+    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+    let p = layout.places.get(&address)?;
+    let mut over: Vec<(usize, &Place)> = layout
+        .places
+        .iter()
+        .filter(|&(&a, q)| a != address && q.heap == p.heap && q.offset < p.offset + p.size && p.offset < q.offset + q.size)
+        .map(|(&a, q)| (a, q))
+        .collect();
+    over.sort_by_key(|(_, q)| q.offset);
+    let mut out = format!(
+        "in heap {} at {:#x}+{:#x} (title {address:#x}..{:#x}); {} member(s) over it on the host",
+        p.heap,
+        p.offset,
+        p.size,
+        p.end,
+        over.len()
+    );
+    for (a, q) in over.iter().take(16) {
+        let page_only = layout.page_only.contains(&(address.min(*a), address.max(*a)));
+        let (from, to) = (q.offset.max(p.offset), (q.offset + q.size).min(p.offset + p.size));
+        out.push_str(&format!(
+            "; {a:#x}..{:#x} {} at {:#x}+{:#x}, over its bytes {:#x}..{:#x} ({}% of it){}",
+            q.end,
+            words(&q.desc),
+            q.offset,
+            q.size,
+            from - p.offset,
+            to - p.offset,
+            (to - from) * 100 / p.size.max(1),
+            if page_only { ", NO byte shared on the console" } else { ", shares bytes on the console" }
+        ));
+    }
+    Some(out)
 }
 
 /// The private data under which a placed resource holds its heap ([`hold`]).
@@ -399,10 +627,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // (The pages come in address order.)
     let under = |from: usize, to: usize| {
         let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
+        pages[first..].iter().take_while(move |p| p.0 < to).copied()
     };
     struct One {
         address: usize,
+        end: usize,
         desc: D3D12_RESOURCE_DESC,
         size: u64,
         alignment: u64,
@@ -420,12 +649,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    // By physical page: the members under it, each with the virtual page it
+    // reaches it through.
+    let mut by_page: HashMap<[usize; 2], Vec<(usize, usize)>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
         let mut any = false;
-        for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
+        for (va, page) in under(address, m.end) {
+            by_page.entry(page).or_default().push((ones.len(), va));
             any = true;
         }
         if !any {
@@ -437,7 +668,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             // SAFETY: a plain query on a live device.
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
             if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
-                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
+                by_page.values_mut().for_each(|v| v.retain(|&(i, _)| i != ones.len()));
                 continue;
             }
             // What it takes made castable, where the host says: no less
@@ -448,41 +679,26 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        ones.push(One {
+            address,
+            end: m.end,
+            desc: m.desc,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+        });
     }
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
-    for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
-            }
-        }
-    }
+    let ranges: Vec<(usize, usize)> = ones.iter().map(|o| (o.address, o.end)).collect();
+    let (page_shares, byte_shares) = sharing(&ranges, by_page.values().map(Vec::as_slice));
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+    // with it (with `strict`: shares bytes of a page with it).
+    let strict = strict();
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
-        }
-    }
+    let packed: Vec<Packed> = ones.iter().map(|o| Packed { size: o.size, alignment: o.alignment, heap: o.heap }).collect();
+    let keys: Vec<usize> = ones.iter().map(|o| o.address).collect();
+    let (offsets, placed) = pack(&packed, &keys, heaps_n, if strict { &byte_shares } else { &page_shares });
+    let (page_only, host_pairs) = page_only_overlaps(&placed, &byte_shares);
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -539,12 +755,77 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         held >> 20,
         heaps.len(),
     );
+    // What the packing made of the title's sharing: pairs that share a page,
+    // of them bytes of one; pairs over each other on the host, of them with
+    // no byte in common on the console (a pass writing the one overwrites
+    // the other here and never on the console).
+    let pairs = |m: &[Vec<bool>]| m.iter().enumerate().map(|(i, row)| row[i + 1..].iter().filter(|&&s| s).count()).sum::<usize>();
+    let only_bytes: u64 = page_only.iter().map(|o| o.2).sum();
+    let trace = photo_trace();
+    if trace || strict {
+        tracing::info!(
+            strict,
+            "alias pool: {:#x}+{:#x} laid out on the host: {} members, {} MB with memory of its own each, {} MB in {} \
+             heap(s); pairs whose title memory shares a physical page {}, of them touching the same bytes {}; pairs \
+             over each other on the host {}, of them with no byte in common on the console {} ({} MB over each other)",
+            range.0,
+            range.1 - range.0,
+            ones.len(),
+            own >> 20,
+            held >> 20,
+            heaps.len(),
+            pairs(&page_shares),
+            pairs(&byte_shares),
+            host_pairs,
+            page_only.len(),
+            only_bytes >> 20,
+        );
+    } else {
+        tracing::debug!(
+            "alias pool: pairs whose title memory shares a page {}, of them bytes {}; over each other on the host {}, of \
+             them with no byte in common on the console {} ({} MB)",
+            pairs(&page_shares),
+            pairs(&byte_shares),
+            host_pairs,
+            page_only.len(),
+            only_bytes >> 20,
+        );
+    }
+    if trace {
+        let mut largest = page_only.clone();
+        largest.sort_by_key(|o| std::cmp::Reverse(o.2));
+        for &(i, j, bytes) in largest.iter().take(24) {
+            let (a, b) = (&ones[i], &ones[j]);
+            tracing::info!(
+                "alias pool: over each other on the host with no byte in common on the console: {:#x}..{:#x} {} at \
+                 {:#x}+{:#x} and {:#x}..{:#x} {} at {:#x}+{:#x}, {:#x} bytes over each other",
+                a.address,
+                a.end,
+                words(&a.desc),
+                offsets[i],
+                a.size,
+                b.address,
+                b.end,
+                words(&b.desc),
+                offsets[j],
+                b.size,
+                bytes,
+            );
+        }
+    }
+    let page_only: HashSet<(usize, usize)> = page_only
+        .iter()
+        .map(|&(i, j, _)| {
+            let (a, b) = (ones[i].address, ones[j].address);
+            (a.min(b), a.max(b))
+        })
+        .collect();
     let places = ones
         .iter()
         .enumerate()
-        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
+        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, size: o.size, end: o.end }))
         .collect();
-    Ok(Layout { range, placement, heaps, places, released: Vec::new() })
+    Ok(Layout { range, placement, heaps, places, released: Vec::new(), page_only })
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -614,7 +895,71 @@ mod reset_views_tests {
             heaps: Vec::new(),
             places: HashMap::new(),
             released: released.to_vec(),
+            page_only: HashSet::new(),
         }
+    }
+
+    const K: usize = PAGE;
+
+    #[test]
+    fn members_that_meet_inside_a_page_share_it_and_no_byte() {
+        // A ends 0x8000 into the page at `va`, B begins there.
+        let va = 0x10_0000;
+        let (a, b) = ((va - K, va + 0x8000), (va + 0x8000, va + 3 * K));
+        assert!(!touch_same_bytes(a, va, b, va));
+        // Overlapping parts of the page do.
+        assert!(touch_same_bytes((va, va + 0x9000), va, (va + 0x8000, va + K), va));
+        // The same physical page under two virtual pages, the same offsets.
+        assert!(touch_same_bytes((va, va + K), va, (5 * K, 6 * K), 5 * K));
+        // Through two virtual pages, parts that do not meet by offset.
+        assert!(!touch_same_bytes((va, va + 0x4000), va, (5 * K + 0x4000, 6 * K), 5 * K));
+        // A range that does not reach the page.
+        assert!(!touch_same_bytes((0, 0x10), va, (va, va + K), va));
+    }
+
+    #[test]
+    fn sharing_tells_a_page_from_its_bytes() {
+        let va = 0x20_0000;
+        let ranges = [(va - K, va + 0x8000), (va + 0x8000, va + 2 * K), (va, va + K)];
+        // One physical page under va, every member reaching it there.
+        let group = [(0, va), (1, va), (2, va)];
+        let (page, bytes) = sharing(&ranges, std::iter::once(&group[..]));
+        assert!(page[0][1] && page[1][0] && page[0][2] && page[1][2]);
+        assert!(!bytes[0][1] && !bytes[1][0], "meeting inside the page is no byte shared");
+        assert!(bytes[0][2] && bytes[2][1]);
+        assert!(!page[0][0] && !bytes[1][1]);
+    }
+
+    #[test]
+    fn strict_packing_keeps_members_with_no_byte_in_common_apart() {
+        // Two 1 MiB members meeting inside one page, and a third over both
+        // pages' bytes.
+        let ones = [Packed { size: 1 << 20, alignment: K as u64, heap: 0 }; 2];
+        let keys = [0x100, 0x200];
+        let page = vec![vec![false, true], vec![true, false]];
+        let bytes = vec![vec![false; 2]; 2];
+        let (loose, placed) = pack(&ones, &keys, 1, &page);
+        assert_eq!(loose, vec![0, 0], "sharing a page lets the second go over the first");
+        let (over, all) = page_only_overlaps(&placed, &bytes);
+        assert_eq!((over, all), (vec![(0, 1, 1 << 20)], 1));
+        let (strict, placed) = pack(&ones, &keys, 1, &bytes);
+        assert_eq!(strict, vec![0, 1 << 20]);
+        assert_eq!(page_only_overlaps(&placed, &bytes), (Vec::new(), 0));
+        // Members that share bytes still overlap when strict.
+        let (shared, placed) = pack(&ones, &keys, 1, &page);
+        assert_eq!(shared, vec![0, 0]);
+        assert_eq!(page_only_overlaps(&placed, &page).0, Vec::new());
+    }
+
+    #[test]
+    fn the_switches_are_off_unless_one_or_on() {
+        assert!(!switch_on(None));
+        assert!(!switch_on(Some("0")));
+        assert!(!switch_on(Some("")));
+        assert!(!switch_on(Some("off")));
+        assert!(switch_on(Some("1")));
+        assert!(switch_on(Some(" 1 ")));
+        assert!(switch_on(Some("ON")));
     }
 
     #[test]
