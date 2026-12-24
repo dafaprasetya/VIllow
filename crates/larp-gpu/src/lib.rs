@@ -149,6 +149,9 @@ pub mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
+// From larpcity (git.larpcity.xyz/larpcity/larp) e9f4282, GPL-3.0-or-later:
+// single-maker coalescing of pinned upload arena misses (opt-in).
+mod uploadgate;
 mod vmcalls;
 mod watch;
 pub mod wcheap;

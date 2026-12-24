@@ -50,9 +50,13 @@ pub(crate) fn log(frames: f64) {
         })
         .collect();
     let [placed, given, lost, heaps, released] = crate::heaps::counts();
+    // From larpcity (git.larpcity.xyz/larpcity/larp) e9f4282, GPL-3.0-or-later.
+    let [waits, timeouts] = crate::uploadgate::counts();
     tracing::debug!(
         "host objects made a frame: {:.1} ({:.2} MB) at {} places: {}; buffers placed in heaps of ours since the start: \
-         {placed} ({given} given back, {lost} whose piece is lost), in {heaps} heaps ({released} released since the start)",
+         {placed} ({given} given back, {lost} whose piece is lost), in {heaps} heaps ({released} released since the start); \
+         pinned upload arena misses since the start (LARP_UPLOAD_SINGLEFLIGHT): waits for another's making {waits}, \
+         timed out {timeouts}",
         all as f64 / frames,
         bytes as f64 / frames / 1e6,
         sites.len(),

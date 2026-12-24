@@ -138,6 +138,8 @@ const CHUNK: u64 = 4 << 20;
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+/// The kind the pieces' upload ring takes turns under (`crate::uploadgate`).
+const UPLOAD_GATE: &str = "pieces upload arenas";
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
@@ -608,6 +610,12 @@ fn make_upload(want: Want) -> Option<Made> {
 /// made with the new memory, which replaces the current buffer only if that
 /// still lacks room (another cut may have made one meanwhile; the spare is
 /// let go after the lock).
+///
+/// From larpcity (git.larpcity.xyz/larpcity/larp) e9f4282,
+/// GPL-3.0-or-later: with `LARP_UPLOAD_SINGLEFLIGHT=1`, concurrent misses of
+/// the ring (not buffers of their own) take a bounded per-kind maker turn
+/// and look at the ring again before creating memory, so threads that run
+/// out together make one upload buffer, not one each.
 fn upload(len: u64) -> Option<Cut> {
     let want = {
         let mut g = state();
@@ -616,10 +624,28 @@ fn upload(len: u64) -> Option<Cut> {
             Err(want) => want,
         }
     };
+    let (want, cut, ticket) = if matches!(want, Want::Upload) {
+        crate::uploadgate::recheck_after_upload_turn(
+            want,
+            || crate::uploadgate::turn_pinned(UPLOAD_GATE),
+            || {
+                let mut g = state();
+                g.get_or_insert_with(State::default).cut(len, None).map(|(cut, _)| cut)
+            },
+        )
+    } else {
+        (want, None, None)
+    };
+    if let Some(cut) = cut {
+        return Some(cut);
+    }
     let made = make_upload(want)?;
     let mut g = state();
-    let (cut, spare) = g.get_or_insert_with(State::default).cut(len, Some(made)).ok()?;
+    let cut = g.get_or_insert_with(State::default).cut(len, Some(made));
+    // The ticket goes with the lock let go, after the new buffer is in.
     drop(g);
+    drop(ticket);
+    let (cut, spare) = cut.ok()?;
     drop(spare);
     Some(cut)
 }

@@ -10,6 +10,24 @@ Why this base (20/12/2026, same save and route, frame generation 2x): in the den
 Larp-Navi v16.7 ran 15.8 fps against 12.4 for VIllow on LumeGX 1.0.9-beta1, rendering 1080p natively (FSR Native AA)
 with the card about 94% busy, while LumeGX at 1280x720 left the card about 63% busy and the processor bound.
 
+## 24/12/2026: larpcity processor ports (1.1.2 candidates)
+Ported by hand from larpcity (git.larpcity.xyz/larpcity/larp), GPL-3.0-or-later. **The FPS effect is not yet
+measured** (no game session yet).
+- **Directory reads and stores tracked per recording without per-copy keys** (`1575da1`; `memory::DirectoryUse`,
+  `HostList::directory_pass`): each dispatch of a shader that reads title memory by address used to insert a key in
+  the list's set under its lock for every numbered copy it looked over (up to 1,023, for reads and again for stores);
+  now a recording keeps two numbers (the last refresh epoch it looked over for reads and for stores) and a pass looks
+  only at copies stamped after them. Adapted to Larp-Navi's rule that an idle copy left out is looked at again once
+  named: each copy carries the epoch it was handed out or last named again after being idle (`Numbered::stamp`), so
+  nothing the keys brought up to date or declared written is missed (unit test against the old keys, with copies
+  handed out, given back, going idle and named again). Same output; less locking and hashing per dispatch.
+- **Pinned upload arena misses coalesced, opt-in** (`e9f4282`; new `uploadgate` module, `pieces::upload`,
+  `texevents::upload_then`; `LARP_UPLOAD_SINGLEFLIGHT=1`, **off by default** as upstream until an A/B shows a
+  benefit): threads that find the pieces' or the texture events' 32 MiB upload ring full at once make one arena
+  instead of one each; the others wait up to 250 ms, then look again before making one themselves. Upstream's gate
+  lives next to an upload-ahead worker (`LARP_UPLOAD_AHEAD`) this tree does not have; only the gate is ported. Waits
+  and timeouts are on the `host objects made a frame` debug line. Runtime-only (warm manifest unchanged).
+
 ## 24/12/2026: VIllow 1.1.1
 - **Frame generation starts anew after a fast camera turn or a cut** (`dlssfg::turned_far`, `LARP_FG_TURN_RESET`,
   percent of the picture's width a frame, 1 to 50, default 8, `0` off): at ~12 fps a fast turn moved the whole

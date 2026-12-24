@@ -5243,6 +5243,10 @@ struct Deferred {
     refreshed: FastSet<(usize, usize, usize)>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
+    // From larpcity (git.larpcity.xyz/larpcity/larp) 1575da1, GPL-3.0-or-later:
+    // what the list's shaders that read title memory by address have
+    // already looked over, two numbers instead of a set key per copy.
+    directory: crate::memory::DirectoryUse,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -5333,6 +5337,7 @@ impl Deferred {
             held,
             refreshed,
             textures,
+            directory,
             writes,
             backs,
             wrote,
@@ -5372,6 +5377,7 @@ impl Deferred {
         held.reuse();
         refreshed.reuse();
         textures.reuse();
+        *directory = Default::default();
         writes.reuse();
         backs.reuse();
         wrote.reuse();
@@ -13985,6 +13991,7 @@ impl HostList {
                 && deferred.copies_held.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
+                && deferred.directory.unused()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
                 && deferred.at_close.is_empty())
@@ -14760,6 +14767,16 @@ impl HostList {
         self.deferred().textures.insert(key)
     }
 
+    /// From larpcity (git.larpcity.xyz/larpcity/larp) 1575da1,
+    /// GPL-3.0-or-later: what a pass over the numbered copies of title
+    /// memory by address still has to look at on this list, with the
+    /// directory's refresh epoch now (`crate::memory::ready`). Called under
+    /// the directory lock. Release the list lock before refreshing a shadow
+    /// or issuing any host work.
+    pub(crate) fn directory_pass(&self, epoch: u64, writes: bool) -> crate::memory::DirectoryPass {
+        self.deferred().directory.advance(epoch, writes)
+    }
+
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
@@ -14803,6 +14820,7 @@ impl HostList {
                 && deferred.copies_held.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
+                && deferred.directory.unused()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
                 && deferred.at_close.is_empty());
@@ -21199,6 +21217,21 @@ pub(crate) mod pix_test_support {
                 MockListPixOp::Close,
             ]
         );
+    }
+
+    // From larpcity (git.larpcity.xyz/larpcity/larp) 1575da1, GPL-3.0-or-later.
+    #[test]
+    fn directory_pass_marks_the_list_until_reset_without_texture_keys() {
+        let (list, _log) = mock_host_list();
+        assert!(list.untouched());
+        list.directory_pass(0, false);
+        assert!(!list.untouched());
+        list.directory_pass(1023, true);
+        assert!(list.deferred().textures.is_empty());
+        list.clear();
+        assert!(list.untouched());
+        list.directory_pass(1023, true);
+        assert!(!list.untouched());
     }
 
     #[test]

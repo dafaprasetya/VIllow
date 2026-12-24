@@ -62,6 +62,54 @@ const PAGE: u64 = 1 << 16;
 /// most, and a directory offset is 32 bits.
 const SECTION: u64 = crate::pieces::LARGE;
 
+// From larpcity (git.larpcity.xyz/larpcity/larp) 1575da1, GPL-3.0-or-later:
+// what one recording of a list has looked over of the numbered copies, for
+// reads and for stores apart, as two numbers instead of a set key per copy
+// (and per pass) taken under the list's lock. Adapted to VIllow (Larp-Navi):
+// the numbers are the directory's refresh epoch (`Memory::refresh_epoch`),
+// not its hand-out count, and each copy carries the epoch it was handed out
+// or last named again after being idle (`Numbered::stamp`), so a copy a pass
+// left out as idle is looked at again once something names it, as with the
+// per-copy keys before.
+/// Refresh epochs already looked over by this recording, independently for
+/// reads and stores. The first read must also retain the directory when
+/// there are no copies.
+#[derive(Default)]
+pub(crate) struct DirectoryUse {
+    read: Option<u64>,
+    written: u64,
+}
+
+/// Work still needed on this list. Each lower bound is exclusive: a copy
+/// whose [`Numbered::stamp`] is above it.
+pub(crate) struct DirectoryPass {
+    first: bool,
+    read_after: Option<u64>,
+    write_after: Option<u64>,
+}
+
+impl DirectoryUse {
+    /// Whether this recording has yet to bind the directory.
+    pub(crate) fn unused(&self) -> bool {
+        self.read.is_none()
+    }
+
+    /// The memory guard serializes numbering and visits. A pass visits
+    /// every live copy that is not idle; an idle one it leaves out gets a
+    /// later stamp once named again, so only stamps after the last pass can
+    /// be new. Returning a number never revives its old stamp.
+    pub(crate) fn advance(&mut self, epoch: u64, writes: bool) -> DirectoryPass {
+        let first = self.unused();
+        let read_after = (self.read != Some(epoch)).then_some(self.read.unwrap_or(0));
+        self.read = Some(epoch);
+        let write_after = (writes && self.written < epoch).then_some(self.written);
+        if writes {
+            self.written = epoch;
+        }
+        DirectoryPass { first, read_after, write_after }
+    }
+}
+
 struct Memory {
     /// Buffer, its mapping, its GPU address.
     directory: (ID3D12Resource, *mut u32, u64),
@@ -77,7 +125,8 @@ struct Memory {
     by_shadow: HashMap<(usize, u64), CopyNumber>,
     /// Zero-based copy indices given back, free.
     free: Vec<CopyNumber>,
-    /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
+    /// Numbers handed out (or given back by [`Memory::orphans`]) so far: the
+    /// view heaps' runs are brought up to date when it moves.
     handed: u64,
     refresh_epoch: u64,
     /// Per host view heap (by address): the first slot of its run, the
@@ -95,8 +144,11 @@ struct Memory {
 /// A numbered copy.
 struct Numbered {
     shadow: Arc<Shadow>,
-    /// Which hand-out of its number this is (unique over the run).
-    id: u64,
+    /// From larpcity 1575da1 (GPL-3.0-or-later), adapted: the refresh epoch
+    /// it was handed out in (unique over the run, as the hand-out id it
+    /// replaces), or last named in after being idle; a list's pass looks at
+    /// it when this is after the list's last pass ([`DirectoryUse`]).
+    stamp: std::cell::Cell<u64>,
     /// The last frame something named one of its pages (a root view, a
     /// constant, a fault).
     used: std::cell::Cell<u64>,
@@ -376,6 +428,7 @@ impl Memory {
             if let Some(Some(c)) = self.copies.get(usize::from(n) - 1) {
                 if mark_named(&c.used, self.now) {
                     self.refresh_epoch += 1;
+                    c.stamp.set(self.refresh_epoch);
                 }
             }
             return Ok(());
@@ -456,7 +509,7 @@ impl Memory {
                 }
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
-                    id: self.handed,
+                    stamp: std::cell::Cell::new(self.refresh_epoch),
                     used: std::cell::Cell::new(self.now),
                     pages,
                     section,
@@ -478,6 +531,7 @@ impl Memory {
         if let Some(Some(c)) = self.copies.get(n) {
             if mark_named(&c.used, self.now) {
                 self.refresh_epoch += 1;
+                c.stamp.set(self.refresh_epoch);
             }
         }
         Ok(())
@@ -841,18 +895,20 @@ pub(crate) fn ready(
         run.handed = handed;
     }
     let base = run.base;
-    const READ: usize = usize::MAX - 0x6d;
-    let first_read = list.first_use(READ);
+    // From larpcity (git.larpcity.xyz/larpcity/larp) 1575da1,
+    // GPL-3.0-or-later: one call under the list's lock per dispatch, not a
+    // set key per pass and per copy.
+    let pass = list.directory_pass(m.refresh_epoch, writes);
     // Each copy once per list, whichever list numbered it. The title records
     // its lists on several threads, so a copy can be numbered by another list
     // (or by the frame's fault notes) after this list's first dispatch: this
     // list's shaders reach it through the directory all the same, and a copy
     // it has not brought up to date, or not declared written, would be read
-    // as it stands and its stores never looked for. Keyed by hand-out (a
-    // number given back and handed out again is another copy), and looked
+    // as it stands and its stores never looked for. By stamp (a number given
+    // back and handed out again is another copy, stamped anew), and looked
     // over when a new number is handed out or an idle copy is named again.
-    // Keys: bits 63 and 62 set, then the kind in bits 61..59, apart from
-    // textures' and the others'.
+    // Read and write passes advance separately: a read-only dispatch cannot
+    // cover a later store.
     //
     // Not every numbered copy: not one nothing named in the last
     // [`IDLE_FRAMES`] frames (by a root view, a constant or a fault). Before,
@@ -863,33 +919,29 @@ pub(crate) fn ready(
     // pointer it read (no root view, no constant, no fault: the page has its
     // copy) reads it as it stands; the copy is brought up to date again once
     // something names it.
-    let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
-    let looks = [(0, 2, true), (1, 3, writes)];
     let now = m.now;
     let refresh_all = refresh_idle();
-    for (epoch, each, wanted) in looks {
-        if !wanted || !list.first_use(key(epoch, m.refresh_epoch)) {
-            continue;
-        }
+    for (reading, after) in [(true, pass.read_after), (false, pass.write_after)] {
+        let Some(after) = after else { continue };
         let count = |w: usize, bytes: u64| {
             WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         };
-        if each == 2 {
+        if reading {
             WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         for c in m.copies.iter().flatten() {
+            if c.stamp.get() <= after {
+                continue;
+            }
             let (start, len) = c.span();
             if !refresh_all && idle(c.used.get(), now) {
-                if each == 2 {
+                if reading {
                     count(W_IDLE, len);
                 }
                 continue;
             }
-            if !list.first_use(key(each, c.id)) {
-                continue;
-            }
-            if each == 2 {
+            if reading {
                 count(W_REFRESHED, len);
                 c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
             } else if c.shadow.uploaded() {
@@ -903,7 +955,7 @@ pub(crate) fn ready(
             }
         }
     }
-    if first_read {
+    if pass.first {
         list.keep(&m.directory.0);
         list.keep(&m.faults.0);
     }
@@ -913,6 +965,143 @@ pub(crate) fn ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// From larpcity (git.larpcity.xyz/larpcity/larp) 1575da1,
+    /// GPL-3.0-or-later, adapted to the refresh epoch and stamps: two lists
+    /// that look over a run of copies being handed out, given back, going
+    /// idle and named again visit every copy the per-copy keys visited
+    /// (none brought up to date or declared written is missed), and a copy
+    /// again only once it was named after going idle.
+    #[test]
+    fn directory_pass_matches_per_copy_keys_on_reuse_late_stores_and_idle_copies() {
+        use std::collections::{HashMap, HashSet};
+        #[derive(Clone, Copy)]
+        struct Copy {
+            id: u64,
+            stamp: u64,
+            used: u64,
+        }
+        let mut lists = [DirectoryUse::default(), DirectoryUse::default()];
+        // The keys before: (kind, epoch) gates and (kind, hand-out) visits.
+        let mut keys: [HashSet<(u8, u64)>; 2] = Default::default();
+        // Per list, kind and hand-out: the stamp it was last visited at.
+        let mut visited: [HashMap<(bool, u64), u64>; 2] = Default::default();
+        let mut copies: [Option<Copy>; 17] = [None; 17];
+        let (mut handed, mut epoch, mut now) = (0u64, 0u64, 0u64);
+        let mut revisits = 0;
+        for step in 0..4096usize {
+            if step % 3 == 0 {
+                now += 1;
+            }
+            let slot = step * 7 % copies.len();
+            if step % 3 == 1 {
+                handed += 1;
+                epoch += 1;
+                copies[slot] = Some(Copy { id: handed, stamp: epoch, used: now });
+            } else if step % 11 == 2 {
+                copies[slot] = None;
+            } else if step % 4 == 3 {
+                if let Some(c) = &mut copies[slot] {
+                    let cell = std::cell::Cell::new(c.used);
+                    if mark_named(&cell, now) {
+                        epoch += 1;
+                        c.stamp = epoch;
+                    }
+                    c.used = cell.get();
+                }
+            }
+            let i = step % 2;
+            if step % 97 == 0 {
+                lists[i] = DirectoryUse::default();
+                keys[i].clear();
+                visited[i].clear();
+            }
+            let writes = step % 5 == 0;
+            let first = !keys[i].contains(&(9, 0));
+            keys[i].insert((9, 0));
+            let pass = lists[i].advance(epoch, writes);
+            assert_eq!(pass.first, first, "step {step}");
+            for (store, after) in [(false, pass.read_after), (true, pass.write_after)] {
+                let kind = u8::from(store);
+                let gate = (!store || writes) && keys[i].insert((kind + 2, epoch));
+                for c in copies.iter().flatten() {
+                    let live = !idle(c.used, now);
+                    let before = gate && live && keys[i].insert((kind, c.id));
+                    let after = after.is_some_and(|last| c.stamp > last) && live;
+                    if before {
+                        assert!(after, "step {step}, copy {}: a visit the keys made is missed", c.id);
+                    }
+                    if after {
+                        if let Some(&at) = visited[i].get(&(store, c.id)) {
+                            assert!(c.stamp > at, "step {step}, copy {}: visited twice at one stamp", c.id);
+                            revisits += 1;
+                        }
+                        visited[i].insert((store, c.id), c.stamp);
+                    }
+                    assert!(!after || before || visited[i].contains_key(&(store, c.id)));
+                }
+            }
+        }
+        // Copies went idle and were named again inside one recording.
+        assert!(revisits > 0);
+    }
+
+    /// From larpcity (git.larpcity.xyz/larpcity/larp) 1575da1,
+    /// GPL-3.0-or-later:
+    /// cargo test --release -p larp-gpu --lib directory_pass_throughput -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn directory_pass_throughput() {
+        use std::hint::black_box;
+        for count in [1usize, 64, COPIES as usize] {
+            let mut keys = Mutex::new(crate::host::FastSet::<usize>::default());
+            let mut epochs = Mutex::new(DirectoryUse::default());
+            let ids: Vec<_> = (1..=count as u64).collect();
+            for compact in [false, true, true, false] {
+                let start = std::time::Instant::now();
+                let mut visits = 0;
+                for _ in 0..1000 {
+                    keys.get_mut().unwrap().clear();
+                    *epochs.get_mut().unwrap() = DirectoryUse::default();
+                    for writes in [false, true, true] {
+                        let handed = black_box(count as u64);
+                        if compact {
+                            let pass = epochs.lock().unwrap().advance(handed, writes);
+                            visits += usize::from(pass.first);
+                            for last in [pass.read_after, pass.write_after].into_iter().flatten() {
+                                for &id in black_box(&ids) {
+                                    if id > last {
+                                        black_box(id);
+                                        visits += 1;
+                                    }
+                                }
+                            }
+                        } else {
+                            let insert = |key| keys.lock().unwrap().insert(key);
+                            visits += usize::from(insert(usize::MAX - 0x6d));
+                            let key = |kind: usize, id: u64| 3 << 62 | kind << 59 | id as usize;
+                            for (epoch, kind, wanted) in [(0, 2, true), (1, 3, writes)] {
+                                if wanted && insert(key(epoch, handed)) {
+                                    for &id in black_box(&ids) {
+                                        if insert(key(kind, id)) {
+                                            black_box(id);
+                                            visits += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                println!(
+                    "{count} copies compact={compact} {:?}, set capacity {}",
+                    start.elapsed(),
+                    keys.get_mut().unwrap().capacity()
+                );
+                assert_eq!(visits, 1000 * (2 * count + 1));
+            }
+        }
+    }
 
     #[test]
     fn naming_an_idle_copy_reopens_the_refresh_epoch_once() {

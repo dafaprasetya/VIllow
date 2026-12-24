@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 56] = [
+const RUNTIME_ONLY: [&str; 57] = [
     "LARP_PRELOAD",
     "LARP_PIPELINE_NO_HOLD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
@@ -117,6 +117,9 @@ const RUNTIME_ONLY: [&str; 56] = [
     "LARP_AUDIO_BUFFER_MS",
     "LARP_XMA_REFILL",
     "LARP_SOUND_THREADS",
+    // Coalescing of pinned upload arena misses (larpcity e9f4282): who makes
+    // upload memory, not what a pipeline is.
+    "LARP_UPLOAD_SINGLEFLIGHT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

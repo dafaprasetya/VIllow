@@ -109,6 +109,9 @@ const BOUND: u64 = 256 << 20;
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+/// The kind the texture events' upload arenas take turns under
+/// (`crate::uploadgate`).
+const ARENA_GATE: &str = "texture events' upload arenas";
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 /// The host's shader-read state for textures.
@@ -1165,8 +1168,15 @@ impl Queue {
 /// with the new memory, which replaces the arena only if it still lacks
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
+///
+/// From larpcity (git.larpcity.xyz/larpcity/larp) e9f4282,
+/// GPL-3.0-or-later: with `LARP_UPLOAD_SINGLEFLIGHT=1`, an arena miss (not a
+/// buffer of its own) takes a bounded per-kind maker turn once and looks at
+/// the queue again before making an arena, so threads that run out together
+/// make one 32 MiB arena, not one each. A timeout falls back to inline
+/// creation; the gate is never consulted a second time for one cut.
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let want = {
+    let mut want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
@@ -1177,17 +1187,46 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) => want,
         }
     };
+    let mut ticket = None;
+    if matches!(want, Want::Arena) {
+        if let crate::uploadgate::Turn::Make(t) = crate::uploadgate::turn_pinned(ARENA_GATE) {
+            ticket = t;
+        }
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            drop(g);
+            drop(ticket);
+            return None;
+        }
+        match q.cut(len, None) {
+            Ok((cut, _)) => {
+                let r = then(q, cut);
+                drop(g);
+                drop(ticket);
+                return Some(r);
+            }
+            Err(again) => want = again,
+        }
+    }
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         drop(g);
+        drop(ticket);
         drop(made);
         return None;
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    let Ok((cut, spare)) = q.cut(len, Some(made)) else {
+        drop(g);
+        drop(ticket);
+        return None;
+    };
     let r = then(q, cut);
+    // The ticket goes with the lock let go, after the new arena is in.
     drop(g);
+    drop(ticket);
     drop(spare);
     Some(r)
 }
