@@ -61,7 +61,9 @@ Reference PC: Ryzen 5 2600 (Zen+, 6 cores / 12 threads, the main limit: the game
 ## 5. Builds and packages
 - `build.bat`: release build into `target\villow`, runtime files from the Larp-Navi package, shader replacements from
   this build.
-- `launcher\build-launcher.bat <folder>`: the WinForms launcher (`launcher/VIllowLauncher.cs`, csc.exe of .NET
-  Framework 4). `villow.env` never locks a Settings row: a value it sets for a row is taken into the row once.
+- **The launcher is private**: `launcher/` (VIllowLauncher.cs, build-launcher.bat, icon, assets) stays out of git
+  and out of any public place; only `launcher/villow.env.example` is tracked, and `VIllow.exe` ships in release
+  packages only. Never commit, paste or upload the launcher's source. `launcher\build-launcher.bat <folder>` builds it
+  locally. `villow.env` never locks a Settings row: a value it sets for a row is taken into the row once.
 - `package.bat <version>`: `dist\VIllow-<version>\` and `dist\VIllow-<version>.zip` plus `dist\SHA256SUMS.txt`.
 - `play.bat` (daily play from source), `play-uji.bat` (A/B switches), `warmup.bat`.

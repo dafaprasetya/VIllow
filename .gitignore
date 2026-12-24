@@ -13,10 +13,10 @@ CLAUDE.md
 # Old LumeGX-era test scripts left in the working folder (kept on branch villow-1.0.9)
 /playrxme*.bat
 
-# VIllow launcher (launcher\build-launcher.bat): official artwork and other local assets stay out of git (only the
-# launcher icon is kept); the built exe, its settings and release packages
-/launcher/assets/*
-!/launcher/assets/logo-launcher.png
+# VIllow launcher: private (source, build script, icon, artwork stay local; only villow.env.example is shared);
+# the built exe ships in release packages only
+/launcher/*
+!/launcher/villow.env.example
 /VIllow.exe
 /villow.ini
 /villow.env

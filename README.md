@@ -159,6 +159,9 @@ build.bat "D:\Larp-Navi-v16.7-RDNA1"   REM same, with that Larp-Navi package fol
 ```
 Output: `target\villow\release\larp.exe` + runtime folders (D3D12, fsr, xess, shader-replace, dxil.dll).
 
+The VIllow launcher (`VIllow.exe`) is not part of this repository: it ships as a program in the
+[releases](https://github.com/dafaprasetya/VIllow/releases). From source, play with `play.bat`.
+
 ### How to play (release package, no build)
 1. Download `VIllow-<version>.zip` from GitHub Releases, extract.
 2. Run `VIllow.exe` (PS5-style launcher): **Play**, **Prepare shaders**, **Settings**.
@@ -218,7 +221,8 @@ launcher and F10.
 - OptiScaler (github.com/optiscaler/OptiScaler) — GPL-3.0.
 - MFG Unlocker (github.com/dashdogy/MFG-Unlocker).
 - NVIDIA Streamline (github.com/NVIDIA-RTX/Streamline).
-- All VIllow code: **GPL-3.0-or-later**.
+- All VIllow code in this repository: **GPL-3.0-or-later**. The launcher (`VIllow.exe`) is a separate program,
+  distributed in the releases only.
 
 ---
 
@@ -368,6 +372,9 @@ build.bat "D:\Larp-Navi-v16.7-RDNA1"   REM sama, dengan folder paket Larp-Navi i
 ```
 Output: `target\villow\release\larp.exe` + folder runtime (D3D12, fsr, xess, shader-replace, dxil.dll).
 
+Launcher VIllow (`VIllow.exe`) tidak ada di repositori ini: dibagikan sebagai program di
+[release](https://github.com/dafaprasetya/VIllow/releases). Dari source, main dengan `play.bat`.
+
 ### Cara main (paket rilis, tanpa build)
 1. Unduh rilis `VIllow-<versi>.zip` dari GitHub Releases, ekstrak.
 2. Jalankan `VIllow.exe` (launcher PS5-style): **Main**, **Siapkan shader**, **Pengaturan**.
@@ -427,4 +434,5 @@ Scaling** (3x) di launcher dan F10.
 - OptiScaler (github.com/optiscaler/OptiScaler) — GPL-3.0.
 - MFG Unlocker (github.com/dashdogy/MFG-Unlocker).
 - NVIDIA Streamline (github.com/NVIDIA-RTX/Streamline).
-- Semua kode VIllow: **GPL-3.0-or-later**.
+- Semua kode VIllow di repositori ini: **GPL-3.0-or-later**. Launcher (`VIllow.exe`) adalah program terpisah,
+  hanya dibagikan lewat release.
