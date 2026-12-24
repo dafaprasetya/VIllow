@@ -689,6 +689,15 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// `LARP_PHOTO_TRACE` (`crate::photowatch`): a title pipeline's programs,
+/// stage and hash, with nothing asked of its host pipeline's making.
+pub(crate) fn programs_words(this: This) -> String {
+    if this.is_null() {
+        return "no pipeline".to_owned();
+    }
+    pipeline(this).shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect::<Vec<_>>().join(", ")
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).

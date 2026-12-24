@@ -289,6 +289,12 @@ fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// `LARP_PHOTO_TRACE` (`crate::photowatch`): the number of the recording of
+/// the host list behind a title list (0: none), with nothing flushed.
+pub(crate) fn host_list_id(this: This) -> u64 {
+    host_list_raw(this).map_or(0, crate::host::HostList::id)
+}
+
 /// The host list behind a title list, if there is a host GPU. Flushes any
 /// pending emulated mesh batch so subsequent barriers, copies, clears,
 /// queries, or non-mesh draws observe exact command order.
@@ -2376,6 +2382,9 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
+    crate::photowatch::access(Some(list), "read back into title memory recorded (lands when the list has run)", true, data as u64, bytes, || {
+        format!("from texture {:#x} subresource {}", src.resource as usize, src.footprint.offset as u32)
+    });
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -2545,6 +2554,7 @@ extern "system" fn clear_rtv(
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
+    let _photo = crate::photowatch::command("colour clear", Some(0));
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
@@ -2594,6 +2604,7 @@ extern "system" fn clear_dsv(
         format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
     const DEPTH_WRITE: u32 = 0x10;
+    let _photo = crate::photowatch::command("depth clear", Some(0));
     uses(list, record.resource, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2615,6 +2626,12 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
         && !copy_owned(list, dst, src, len)
     {
+        // `LARP_PHOTO_TRACE`: a copy over a phone photo's memory said.
+        if crate::photowatch::armed() {
+            let what = || format!("{dst:#x} <- {src:#x}, {len:#x} bytes, CopyMemoryToMemoryX made by the CPU at submission");
+            crate::photowatch::access(Some(list), "title-memory copy: source", false, src, len, what);
+            crate::photowatch::access(Some(list), "title-memory copy: destination", true, dst, len, what);
+        }
         let len = len as usize;
         list.defer(move || {
             if crate::texture::committed(src as *const u8, len)
@@ -3072,18 +3089,25 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state_mesh_emu_at(this, DRAW, |list, s| {
+            let _photo = crate::photowatch::command("draw", Some(s.pipeline_object()));
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        with_state_at(this, DISPATCH, |list, s| s.dispatch(list, x, y, z, false));
+        with_state_at(this, DISPATCH, |list, s| {
+            let _photo = crate::photowatch::command("dispatch", Some(s.pipeline_object()));
+            s.dispatch(list, x, y, z, false)
+        });
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state_at(this, DISPATCH, |list, s| s.dispatch(list, x, y, z, threads));
+        with_state_at(this, DISPATCH, |list, s| {
+            let _photo = crate::photowatch::command("dispatch", Some(s.pipeline_object()));
+            s.dispatch(list, x, y, z, threads)
+        });
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -3094,7 +3118,10 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state_mesh_emu_at(this, MESH, |list, s| s.dispatch_mesh(list, x));
+        with_state_mesh_emu_at(this, MESH, |list, s| {
+            let _photo = crate::photowatch::command("mesh dispatch", Some(s.pipeline_object()));
+            s.dispatch_mesh(list, x)
+        });
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -3113,7 +3140,10 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state_mesh_emu_at(this, MESH, |list, s| s.dispatch_mesh(list, x));
+        with_state_mesh_emu_at(this, MESH, |list, s| {
+            let _photo = crate::photowatch::command("mesh dispatch", Some(s.pipeline_object()));
+            s.dispatch_mesh(list, x)
+        });
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -3126,6 +3156,7 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state_mesh_emu_at(this, INDEXED, |list, s| {
+            let _photo = crate::photowatch::command("indexed draw", Some(s.pipeline_object()));
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -3175,6 +3206,7 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state_mesh_emu_at(this, crate::recordtimes::INDIRECT, |list, s| {
+            let _photo = crate::photowatch::command("indirect execution", Some(s.pipeline_object()));
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if !ran {
                 recording = Some((list.id(), s.indirect_binding()));

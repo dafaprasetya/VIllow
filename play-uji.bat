@@ -10,7 +10,9 @@ rem   S  pantulan "langit" tanpa ray tracing lebih redup: LARP_AMBIENT_SPECULAR=
 rem      untuk aspal basah yang putih susu
 rem   P  LARP_ALIAS_CLEAR_UAV=all: texture alias pool yang dibuang game di-clear juga lewat UAV,
 rem      untuk foto HP yang rusak sepertiga atas
-rem   T  LARP_PHOTO_TRACE=1: log foto HP (item readback) + tumpukan alias pool, untuk melacak foto rusak
+rem   T  LARP_PHOTO_TRACE=1: log foto HP (item readback) + tumpukan alias pool, untuk melacak foto rusak;
+rem      juga semua akses GPU ke memori foto (baris "photo watch:") dan dump mentah .rgba ke logs\photo
+rem      (LARP_PHOTO_TRACE_DIR)
 rem   A  LARP_ALIAS_STRICT=1: anggota alias pool hanya ditumpuk di host bila berbagi byte (bukan hanya
 rem      halaman 64 KiB) di konsol; makan VRAM lebih, uji A/B foto HP
 rem   N  LARP_ALIAS_SHARE=0: alias pool tidak berbagi memori sama sekali (VRAM +~1 GB), uji pembuktian foto HP
@@ -56,6 +58,7 @@ if /i "%~1"=="B" (
 )
 if /i "%~1"=="T" (
   set "LARP_PHOTO_TRACE=1"
+  set "LARP_PHOTO_TRACE_DIR=%~dp0..\VIllow-data\villow\logs\photo"
   set "MODES=%MODES% T"
   shift
   goto next

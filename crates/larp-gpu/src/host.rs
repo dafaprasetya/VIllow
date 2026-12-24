@@ -8377,6 +8377,8 @@ fn read_backs(list: &HostList) {
     // what they held at its submission.
     #[cfg(feature = "diagnostics")]
     list.deferred().heap_constants.compare();
+    // `LARP_PHOTO_TRACE`: the list has run (an item block's copy landed).
+    crate::photowatch::list_ran(list);
     let texture_backs = std::mem::take(&mut list.deferred().texture_backs);
     if !texture_backs.is_empty() {
         crate::copyback::ran(texture_backs);
@@ -8386,6 +8388,14 @@ fn read_backs(list: &HostList) {
         crate::copyback::readbacks::land(readback_backs);
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+        crate::photowatch::access(
+            Some(list),
+            "read back landing in title memory (the list has run)",
+            true,
+            *at as u64,
+            (pitch * rows.saturating_sub(1) + row) as u64,
+            || format!("{rows} rows of {row} bytes at {pitch}"),
+        );
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -11916,6 +11926,8 @@ impl Host {
                 ends.push(lists.len());
             }
         }
+        // `LARP_PHOTO_TRACE`: the lists that touched a phone photo, sent.
+        crate::photowatch::submitted(runs, this_submission);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
@@ -13278,6 +13290,8 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         const DEPTH_STENCIL_FLAG: u32 = 0x2;
+        // `LARP_PHOTO_TRACE`: a use over a phone photo's memory said.
+        crate::photowatch::texture_use(self, resource, wanted);
         if wanted & WRITE_STATES != 0
             && self.has_twin_kept.load(Ordering::Relaxed)
             && copy.flags() & DEPTH_STENCIL_FLAG != 0
@@ -14034,6 +14048,12 @@ impl HostList {
     /// far: a call into the kernel for some 480 bytes, 14,042 times a frame
     /// in one run (6.8 MB; "moves 19 ms" with the refreshes' own reads).
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
+        // `LARP_PHOTO_TRACE`: a copy over a phone photo's memory said.
+        if crate::photowatch::armed() {
+            let what = || format!("{dst:p} <- {src:p}, {len:#x} bytes, made by the CPU at submission");
+            crate::photowatch::access(Some(self), "title-memory copy: source", false, src as u64, len as u64, what);
+            crate::photowatch::access(Some(self), "title-memory copy: destination", true, dst as u64, len as u64, what);
+        }
         let mut deferred = self.deferred();
         deferred
             .copies

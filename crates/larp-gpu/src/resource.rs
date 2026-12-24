@@ -2631,6 +2631,38 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER && !matches!(r.backing, Backing::Handle(_))).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// `LARP_PHOTO_TRACE` (`crate::photowatch`): what a texture's console size
+/// follows from in its description, as a key.
+pub(crate) fn size_key(desc: &ResourceDesc) -> [u64; 4] {
+    [
+        u64::from(desc.dimension) | u64::from(desc.layout) << 32,
+        desc.width,
+        u64::from(desc.height) | u64::from(desc.depth_or_array_size) << 32 | u64::from(desc.mip_levels) << 48,
+        u64::from(desc.format) | u64::from(desc.flags) << 32,
+    ]
+}
+
+/// `LARP_PHOTO_TRACE`: a texture's bytes in console memory, as its layout
+/// gives them ([`texture_layout`]).
+pub(crate) fn console_bytes(desc: &ResourceDesc) -> Option<u64> {
+    texture_layout(desc).map(|t| t.size)
+}
+
+/// `LARP_PHOTO_TRACE`: a texture's description in words.
+pub(crate) fn desc_words(desc: &ResourceDesc) -> String {
+    format!(
+        "{}x{}x{} mips {} format {} flags {:#x} layout {:#x} samples {}",
+        desc.width,
+        desc.height,
+        desc.depth_or_array_size,
+        desc.mip_levels,
+        desc.format,
+        desc.flags,
+        desc.layout,
+        desc.sample_count
+    )
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {

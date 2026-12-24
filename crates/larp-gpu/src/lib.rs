@@ -32,6 +32,8 @@ pub mod cardmem;
 mod copyheaps;
 mod hostmem;
 mod poolheap;
+/// `LARP_PHOTO_TRACE`: the phone photos' memory watched (diagnostics, off by default).
+mod photowatch;
 mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.

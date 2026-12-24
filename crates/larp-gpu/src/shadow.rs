@@ -691,6 +691,15 @@ fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)], failed: &mut 
         return 0;
     };
     let mut stored = 0;
+    // `LARP_PHOTO_TRACE`: what lands over a phone photo's memory said.
+    crate::photowatch::access(
+        None,
+        "what shaders wrote landing in title memory (copy back after a submission)",
+        true,
+        (start + first) as u64,
+        (last + n - first) as u64,
+        || format!("{} runs of changed bytes", runs.len()),
+    );
     crate::watch::our_write(start + first, last + n - first, || {
         for &(a, n) in runs {
             if crate::host::write_mapped((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n) {
@@ -2014,8 +2023,14 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset. `ask`: who asks,
     /// and what the title declared (diagnostics, `crate::askwhy`).
+    #[track_caller]
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = larp_tracy::zone_fine!("mirror: refresh asked");
+        // `LARP_PHOTO_TRACE`: a read over a phone photo's memory said.
+        if crate::photowatch::armed() {
+            let at = std::panic::Location::caller();
+            crate::photowatch::buffer_use(list, "buffer read (brought up to date for the GPU)", false, address, len, at);
+        }
         // The layer's card buffer: only held.
         if self.owned {
             self.owned_use(list, address, len, ask);
@@ -2092,8 +2107,13 @@ impl Shadow {
     /// guards or the write watch ([`Shadow::take_exact`]): a root view read
     /// by the engine's size (`crate::rootsize`). Keeps the copy alive until
     /// the list is reset.
+    #[track_caller]
     pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = larp_tracy::zone_fine!("mirror: exact refresh asked");
+        if crate::photowatch::armed() {
+            let at = std::panic::Location::caller();
+            crate::photowatch::buffer_use(list, "buffer read (root view, exact size)", false, address, len, at);
+        }
         if self.owned {
             self.owned_use(list, address, len, ask);
             return;
@@ -2458,6 +2478,11 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
+        // `LARP_PHOTO_TRACE`: a write over a phone photo's memory said.
+        if crate::photowatch::armed() {
+            let at = std::panic::Location::caller();
+            crate::photowatch::buffer_use(list, "buffer write (declared written by the GPU)", true, address, len, at);
+        }
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.

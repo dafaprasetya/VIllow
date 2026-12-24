@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 59] = [
+const RUNTIME_ONLY: [&str; 60] = [
     "LARP_PRELOAD",
     "LARP_PIPELINE_NO_HOLD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
@@ -124,6 +124,7 @@ const RUNTIME_ONLY: [&str; 59] = [
     // photo trace's lines: neither is part of a pipeline's description.
     "LARP_ALIAS_STRICT",
     "LARP_PHOTO_TRACE",
+    "LARP_PHOTO_TRACE_DIR",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -837,6 +838,7 @@ mod tests {
             ("LARP_ALIAS_CLEAR_UAV", "all"),
             ("LARP_ALIAS_STRICT", "1"),
             ("LARP_PHOTO_TRACE", "1"),
+            ("LARP_PHOTO_TRACE_DIR", "C:\\logs\\photo"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }

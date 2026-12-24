@@ -591,7 +591,30 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     add(MADE_BYTES_BY + Case::Item as usize, block.size);
     add(ITEMS, 1);
     kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows });
+    // `LARP_PHOTO_TRACE`: the texture's console memory watched (`crate::photowatch`).
+    if crate::poolheap::photo_trace() {
+        crate::photowatch::item(this, data, &footprint, rows);
+    }
     Ok(data)
+}
+
+/// `LARP_PHOTO_TRACE` (`crate::photowatch`'s dumps): the first `out.len()`
+/// bytes of the live item block at `block` copied into `out`, under the
+/// lock that keeps a block from going meanwhile. False if no live block is
+/// there or it is shorter.
+pub(crate) fn read_item_block(block: usize, out: &mut [u8]) -> bool {
+    let kepts = kept();
+    let Some(b) = kepts.items.get(&block) else {
+        return false;
+    };
+    if (out.len() as u64) > b.block.size {
+        return false;
+    }
+    // SAFETY: the block is mapped for its life and lives while the lock is
+    // held (a free takes the write lock before it releases the block); the
+    // range lies inside it (checked above).
+    unsafe { std::ptr::copy_nonoverlapping(b.block.data as *const u8, out.as_mut_ptr(), out.len()) };
+    true
 }
 
 /// Items said by [`trace_item`] since the start.
@@ -667,6 +690,8 @@ pub fn item_copy(list: usize, block: usize) -> bool {
         return false;
     };
     if crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
+        // `LARP_PHOTO_TRACE`: where the copy into a watched block stands.
+        crate::photowatch::block_copy(list, block, subresource);
         add(ITEM_COPIES, 1);
         add(COPIES_BY + Case::Item as usize, 1);
         add(COPY_BYTES_BY + Case::Item as usize, u64::from(footprint.Footprint.RowPitch) * u64::from(rows));
@@ -684,6 +709,7 @@ pub fn item_free(block: usize) -> bool {
         return false;
     };
     add(ITEMS_FREED, 1);
+    crate::photowatch::block_freed(block);
     release(b.block);
     true
 }

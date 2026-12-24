@@ -156,6 +156,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
     };
     let first = list.first_use(placed as usize);
+    // `LARP_PHOTO_TRACE`: the uses below said as this copy's.
+    let _photo = crate::photowatch::command("alias copy (the texels of a texture the host writes, into a view the title placed in its memory) in a shader read", None);
     // Copied at the list's first use of the view and again after a write
     // of the source in the list (its last use is then another than this
     // read). The copy stands where the title reads the view: the source in

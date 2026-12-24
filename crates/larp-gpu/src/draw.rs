@@ -2741,6 +2741,11 @@ impl State {
         }
     }
 
+    /// The title pipeline set (`LARP_PHOTO_TRACE`, `crate::photowatch`).
+    pub(crate) fn pipeline_object(&self) -> usize {
+        self.pipeline
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
         if !std::mem::take(&mut self.recycled_clean) {
             self.clear();
@@ -9762,6 +9767,9 @@ fn readable(
         // every use.
         let declared = kind == ResourceType::Uav && !shadow.writes_stay();
         if shadow.only_held() {
+            crate::photowatch::access(Some(list), "buffer read or write (a table view of a copy on the card)", declared, address, len, || {
+                format!("of a buffer's copy whose card buffer is the layer's, {kind:?} view in a table")
+            });
             let _first = shadow.owned_use(list, address, len, Ask::sized(who, len));
             steady = match (shadow.uploaded(), declared) {
                 (_, true) => None,

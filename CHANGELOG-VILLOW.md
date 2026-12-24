@@ -10,6 +10,30 @@ Why this base (20/12/2026, same save and route, frame generation 2x): in the den
 Larp-Navi v16.7 ran 15.8 fps against 12.4 for VIllow on LumeGX 1.0.9-beta1, rendering 1080p natively (FSR Native AA)
 with the card about 94% busy, while LumeGX at 1280x720 left the card about 63% busy and the processor bound.
 
+## 24/12/2026: phone photo diagnostics (GPU passes over the photo, raw dumps)
+What is proven: the damage is in the saved photo itself, not in the gallery's display. Every one of 13 saved photos
+(`data\7952987A\storage\GA4xx_<id>`, an "ASAV" PHOTO container holding a 960x536 JPEG from byte 396, plus the
+536x536 `GA8xx_<id>` thumbnail), from different days and builds, is broken the same way: rows 0-40 black, rows about
+40-255 a regular 8x8 grid in which each cell has a few coloured pixels in its top-left corner and black elsewhere (the
+look of the current image's 8x8 DCT coefficients shown as pixels; the subject's silhouette is visible in it), rows
+255-536 a perfect photo. The layer has no JPEG or DCT code, so the bytes the title's own encoder took in already held
+that data in the top part. Ruled out before: the alias pool (the texture is not in it), a wrong row pitch,
+`LARP_ALIAS_CLEAR_UAV=all`, `LARP_ALIAS_SHARE=0`.
+
+This build only adds diagnostics, off by default (nothing is waited for, flushed or recorded differently):
+- **`LARP_PHOTO_TRACE=1`** now also watches the console memory of each readback item of 1 MiB or more over a texture
+  the card writes (`crates/larp-gpu/src/photowatch.rs`, up to 4 ranges, 600 frames from each item) and says every GPU
+  access the layer sees over it (`photo watch: ...`: frame, order, list, kind, read or write, the photo's rows touched,
+  the texture or buffer, the draw or dispatch and its programs' hashes); accesses outside that window are kept and
+  said at the next item (`before the item`). It says where the copy into the item's block (what the title's CPU reads)
+  is recorded, the submission that sends it, when it has run, and when the title frees the block.
+- Raw dumps (`photo-<n>-f<frame>-<stage>.rgba` with a `.txt`, 24 at most): the block and the texture's title memory
+  when the copy has run and every 30 frames for 150 frames, into **`LARP_PHOTO_TRACE_DIR`** (default
+  `%TEMP%\villow-photo`; `play-uji.bat T` puts them in `..\VIllow-data\villow\logs\photo`).
+- Not seen by the watch (said in `photowatch.rs`): textures and buffers a shader reaches by index in the view heap
+  without a table, uses a draw repeats with the same bindings in one list (the first is said), and the title's CPU
+  reads of the block.
+
 ## 24/12/2026: phone photo / regions investigation (1.1.2 candidate)
 Two open bugs, also in the original Larp-Navi package: the phone gallery's photos show coloured noise over their top
 part with the photo's shapes still seen through it (`SCREENSHOT\galery foto.png`, `foto terlihat aneh.png`), and
