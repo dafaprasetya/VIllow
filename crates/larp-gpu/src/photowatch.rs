@@ -47,6 +47,26 @@
 //!   the item is not made: it would need a barrier or another list on the
 //!   queue between the title's.
 //!
+//! - The sources of the draw that wrote a photo (VIllow 25/12/2026: the draw
+//!   of pixel program `618a9eb51df0501d`, which only samples one texture at
+//!   an explicit level and multiplies it by two colours, writes the broken
+//!   rows; what it reads holds them). Every command's views (`draw.rs`
+//!   `readable`: shader, unordered and constant views, a placed view with
+//!   what the layer makes of it) and texture uses are held on the recording
+//!   thread ([`RECENT`]); when a draw or dispatch writes a 960x536 2D
+//!   texture they go into a third ring ([`FEEDS`]), with the list's uses
+//!   before it, and the command's further uses follow. At each item, the
+//!   photo's draw's views and uses are said (`photo N draw: ...`, `photo N
+//!   before its draw: ...`), each texture or placed view it read becomes a
+//!   source ([`SOURCES`] at most): its host placement in the alias pool
+//!   (`crate::poolheap::describe`), the entries over its memory, object or
+//!   host copy of the last [`BACK`] frames (`photo N source K earlier:
+//!   ...`), and a raw dump of its title memory at the item and when the
+//!   copy has run (`photo-N-fF-item-source-K.bin` with a `.txt`). Sources
+//!   are candidates from then on ([`Why::Source`]), and title memory read
+//!   or written over them is kept (`crate::texevents`' reads of a placed
+//!   view's levels say so).
+//!
 //! Not seen: textures and buffers a shader reaches by index in the view heap
 //! without a table (`draw.rs` `heap_buffers` brings buffer spans up to date,
 //! said; a texture read so is not), uses a draw repeats in one list with the
@@ -109,6 +129,24 @@ pub(crate) const PHOTO_HEIGHT: u32 = 536;
 /// Title objects and host copies remembered with the address each was last
 /// at.
 const KNOWN: usize = 4096;
+/// Entries kept from the start of the views and uses of the commands that
+/// wrote a 960x536 2D texture, and of their lists before them.
+pub(crate) const FEEDS: usize = 16_384;
+/// Views and uses held on a recording thread until a command writes a
+/// 960x536 2D texture.
+pub(crate) const RECENT_HELD: usize = 96;
+/// Sources remembered (textures and placed views photos' draws read).
+pub(crate) const SOURCES: usize = 16;
+/// Sources taken per photo.
+pub(crate) const SOURCES_PER_PHOTO: usize = 6;
+/// Earlier entries said per source.
+pub(crate) const SOURCE_LINES: usize = 300;
+/// Entries said of a photo's draw and of its list before it.
+pub(crate) const DRAW_LINES: usize = 64;
+/// The most bytes of a source's title memory dumped.
+pub(crate) const SOURCE_BYTES: u64 = 16 << 20;
+/// Source dumps written in all.
+pub(crate) const SOURCE_DUMPS: u32 = 32;
 
 /// Ranges watched, and [`FROM_START`] once the switch is seen on: 0 with the
 /// switch off, so every hook returns at once.
@@ -123,6 +161,16 @@ static PAST_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PAST_OBJECTS: [AtomicUsize; PAST] = [const { AtomicUsize::new(0) }; PAST];
 static PAST_HOSTS: [AtomicUsize; PAST] = [const { AtomicUsize::new(0) }; PAST];
 static PAST_RANGES: [[AtomicU64; 2]; PAST] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; PAST];
+/// The sources of photos' draws, likewise: slots filled (the next slot
+/// is the count's rest), title objects, host copies, console ranges.
+static SOURCE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SOURCE_NEXT: AtomicUsize = AtomicUsize::new(0);
+static SOURCE_OBJECTS: [AtomicUsize; SOURCES] = [const { AtomicUsize::new(0) }; SOURCES];
+static SOURCE_HOSTS: [AtomicUsize; SOURCES] = [const { AtomicUsize::new(0) }; SOURCES];
+static SOURCE_RANGES: [[AtomicU64; 2]; SOURCES] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; SOURCES];
+/// The commands recorded, numbered across threads (a draw, dispatch,
+/// clear or execution: [`command`] with a pipeline).
+static SERIAL: AtomicU64 = AtomicU64::new(0);
 /// The rings kept from the start (none with the switch off).
 static EARLY: Mutex<Option<Early>> = Mutex::new(None);
 /// The ranges' bounds, start and end (equal: free), for the hooks' test
@@ -264,6 +312,12 @@ pub(crate) enum Why {
     Host,
     /// Its console memory meets an earlier photo's.
     Range,
+    /// A source of an earlier photo's draw: its title object, host copy,
+    /// or over its memory.
+    Source,
+    /// A view or use of a command that wrote a 960x536 2D texture, or of
+    /// its list before it.
+    Feeds,
 }
 
 impl Why {
@@ -273,6 +327,8 @@ impl Why {
             Why::Object => "the title object of an earlier photo",
             Why::Host => "the host copy of an earlier photo",
             Why::Range => "over an earlier photo's memory",
+            Why::Source => "a source of an earlier photo's draw, or over its memory",
+            Why::Feeds => "a view or use of a command that wrote a 960x536 2D texture",
         }
     }
 }
@@ -417,6 +473,18 @@ struct Watched {
     later_from: u64,
     later_done: u32,
     ran_seen: bool,
+    /// The sources of its draw, dumped again when the copy has run.
+    sources: Vec<SourceDump>,
+}
+
+/// A source's title memory to dump: its number for the photo, where, how
+/// many bytes, and the words of its sidecar.
+#[derive(Clone)]
+struct SourceDump {
+    k: usize,
+    from: u64,
+    len: u64,
+    words: String,
 }
 
 struct State {
@@ -432,6 +500,8 @@ struct State {
     /// Dumps whose memory could not be read, said once: photo, block (else
     /// title memory). Not tried again.
     unread: Vec<(u32, bool)>,
+    /// Source dumps left to write.
+    source_dumps: Budget,
 }
 
 impl State {
@@ -444,6 +514,7 @@ impl State {
             dumps: Budget(DUMPS),
             events: Budget(EVENTS),
             unread: Vec::new(),
+            source_dumps: Budget(SOURCE_DUMPS),
         }
     }
 }
@@ -504,6 +575,8 @@ pub(crate) enum Event {
     HostMade { d3d: usize, pooled: bool },
     /// A title texture object released.
     ObjectGone,
+    /// A view a command reads or writes through (`draw.rs` `readable`).
+    View,
 }
 
 /// An entry kept from the start.
@@ -536,6 +609,12 @@ pub(crate) struct Entry {
     /// before, if any.
     was: Option<u64>,
     host_was: Option<u64>,
+    /// The command it was made in ([`SERIAL`]; 0: outside one).
+    serial: u64,
+    /// More words: a view's, said after the texture.
+    note: Option<Arc<str>>,
+    /// A view as the command had it, until its words are made ([`feed`]).
+    view: Option<Arc<(larp_shader::ResourceType, crate::descriptor::View, Option<crate::descriptor::View>)>>,
 }
 
 impl Entry {
@@ -560,13 +639,16 @@ impl Entry {
             why: None,
             was: None,
             host_was: None,
+            serial: 0,
+            note: None,
+            view: None,
         }
     }
 
     /// Whether it is said before others when the cap is reached ([`pick`]):
     /// a write, or an object's or host copy's making or end.
     fn important(&self) -> bool {
-        self.write || self.event != Event::Use
+        self.write || !matches!(self.event, Event::Use | Event::View)
     }
 }
 
@@ -588,6 +670,9 @@ struct Early {
     objects: HashMap<usize, u64>,
     hosts: HashMap<usize, u64>,
     photos: VecDeque<PastPhoto>,
+    /// Views and uses of the commands that wrote a 960x536 2D texture, and
+    /// of their lists before them ([`feed`]).
+    feeds: VecDeque<Entry>,
 }
 
 impl Early {
@@ -598,6 +683,7 @@ impl Early {
             objects: HashMap::new(),
             hosts: HashMap::new(),
             photos: VecDeque::with_capacity(PAST),
+            feeds: VecDeque::with_capacity(FEEDS),
         }
     }
 }
@@ -607,7 +693,10 @@ impl Early {
 enum Ring {
     Marks,
     Writes,
+    Feeds,
 }
+
+const _: () = assert!(SOURCES <= PAST);
 
 /// The earlier photos as the hooks read them, without a lock.
 struct PastNow {
@@ -623,14 +712,29 @@ impl PastNow {
     }
 
     fn load() -> PastNow {
-        let n = PAST_COUNT.load(Relaxed).min(PAST);
+        PastNow::load_from(PAST_COUNT.load(Relaxed), &PAST_OBJECTS, &PAST_HOSTS, &PAST_RANGES)
+    }
+
+    /// The sources of earlier photos' draws, as [`PastNow::load`] takes the
+    /// photos.
+    fn sources() -> PastNow {
+        PastNow::load_from(SOURCE_COUNT.load(Relaxed), &SOURCE_OBJECTS, &SOURCE_HOSTS, &SOURCE_RANGES)
+    }
+
+    fn load_from(count: usize, objects: &[AtomicUsize], hosts: &[AtomicUsize], ranges: &[[AtomicU64; 2]]) -> PastNow {
+        let n = count.min(PAST).min(objects.len());
         let mut p = PastNow { n, ..PastNow::none() };
         for i in 0..n {
-            p.objects[i] = PAST_OBJECTS[i].load(Relaxed);
-            p.hosts[i] = PAST_HOSTS[i].load(Relaxed);
-            p.ranges[i] = (PAST_RANGES[i][0].load(Relaxed), PAST_RANGES[i][1].load(Relaxed));
+            p.objects[i] = objects[i].load(Relaxed);
+            p.hosts[i] = hosts[i].load(Relaxed);
+            p.ranges[i] = (ranges[i][0].load(Relaxed), ranges[i][1].load(Relaxed));
         }
         p
+    }
+
+    /// Whether `[from, to)` meets one of the ranges.
+    fn meets(&self, from: u64, to: u64) -> bool {
+        self.view().ranges.iter().any(|&(s, e)| s < e && from < e && s < to)
     }
 
     fn view(&self) -> Past<'_> {
@@ -656,6 +760,57 @@ thread_local! {
     /// thread, and the frame: the pipeline is live while a command of it is
     /// recorded.
     static PROGRAMS: RefCell<(usize, u64, Option<Arc<str>>)> = const { RefCell::new((0, 0, None)) };
+    /// The command being recorded on this thread ([`SERIAL`]; 0: none).
+    static NOW: Cell<u64> = const { Cell::new(0) };
+    /// Views and uses of the commands recorded on this thread, held until
+    /// one writes a 960x536 2D texture ([`feed`]).
+    static RECENT: RefCell<Recent> = const { RefCell::new(Recent { photo: 0, held: VecDeque::new() }) };
+}
+
+/// What a recording thread holds for [`feed`].
+struct Recent {
+    /// The last command that wrote a 960x536 2D texture: its views and uses
+    /// go into the ring as they come.
+    photo: u64,
+    /// The last [`RECENT_HELD`] views and uses, oldest first.
+    held: VecDeque<Entry>,
+}
+
+/// A view or use `e` of the command recorded on this thread: held, or into
+/// the ring if the command wrote a 960x536 2D texture. `photo_write`: this
+/// is that write; the command's views and uses held so far, and those of
+/// its list before it, go into the ring with it.
+fn feed(e: &Entry, photo_write: bool) {
+    if e.serial == 0 {
+        return;
+    }
+    let out: Vec<Entry> = RECENT.with_borrow_mut(|r| feed_step(r, e, photo_write));
+    for mut e in out {
+        e.why = e.why.or(Some(Why::Feeds));
+        if let Some(view) = e.view.take() {
+            e.note = Some(Arc::from(view_note(&view)));
+        }
+        put(e, Ring::Feeds);
+    }
+}
+
+/// [`feed`]'s step on what a thread holds: the entries that go into the
+/// ring now, oldest first.
+fn feed_step(r: &mut Recent, e: &Entry, photo_write: bool) -> Vec<Entry> {
+    if r.photo == e.serial {
+        return vec![e.clone()];
+    }
+    if photo_write {
+        r.photo = e.serial;
+        let (mine, rest): (VecDeque<Entry>, VecDeque<Entry>) =
+            std::mem::take(&mut r.held).into_iter().partition(|h| h.list == e.list);
+        r.held = rest;
+        let mut out: Vec<Entry> = mine.into_iter().collect();
+        out.push(e.clone());
+        return out;
+    }
+    keep(&mut r.held, RECENT_HELD, e.clone());
+    Vec::new()
 }
 
 /// Title pipeline `pipeline`'s programs in words, while a command of it is
@@ -690,6 +845,7 @@ fn new_entry(
         pipeline,
         programs: programs_of(pipeline, frame),
         at,
+        serial: if command.is_empty() { 0 } else { NOW.get() },
         ..Entry::bare(frame, list.map_or(0, HostList::id), event, kind, write, from, to)
     }
 }
@@ -709,6 +865,7 @@ fn put(mut e: Entry, ring: Ring) {
     match ring {
         Ring::Marks => keep(&mut early.marks, MARKS, e),
         Ring::Writes => keep(&mut early.writes, WRITES, e),
+        Ring::Feeds => keep(&mut early.feeds, FEEDS, e),
     }
 }
 
@@ -729,14 +886,25 @@ fn console_size(desc: &ResourceDesc) -> Option<u64> {
 fn candidate_of(object: usize, host: usize, address: u64, desc: &ResourceDesc) -> Option<(Why, u64, u64)> {
     let (two_d, width, height) = crate::resource::plane(desc);
     let past = PastNow::load();
+    let sources = PastNow::sources();
     let shape = two_d && width == PHOTO_WIDTH && height == PHOTO_HEIGHT;
-    if !shape && past.n == 0 {
+    if !shape && past.n == 0 && sources.n == 0 {
         return None;
     }
     let range = console_size(desc).map(|size| (address, address.saturating_add(size.max(1))));
-    let why = candidate(two_d, width, height, object, host, range, &past.view())?;
+    let why = candidate(two_d, width, height, object, host, range, &past.view())
+        .or_else(|| source_of(object, host, range, &sources))?;
     let (from, to) = range.unwrap_or((address, address));
     Some((why, from, to))
+}
+
+/// [`Why::Source`] if title object `object`, host copy `host` or console
+/// memory `range` is a source's of an earlier photo's draw.
+fn source_of(object: usize, host: usize, range: Option<(u64, u64)>, sources: &PastNow) -> Option<Why> {
+    if sources.n == 0 {
+        return None;
+    }
+    candidate(false, 0, 0, object, host, range, &sources.view()).map(|_| Why::Source)
 }
 
 /// Title texture object `object` at title `address`, described by `desc`,
@@ -817,6 +985,11 @@ fn large_write(list: Option<&HostList>, kind: &'static str, from: u64, to: u64, 
 /// An earlier entry in words, for an item over `[start, end)` of rows of
 /// `pitch` bytes; `why`: why it is said.
 fn entry_words(e: &Entry, start: u64, end: u64, pitch: u64, why: &str) -> String {
+    entry_words_of(e, (start, end, pitch), why, "the photo's")
+}
+
+/// [`entry_words`] over the memory of `whose` (the photo's, a source's).
+fn entry_words_of(e: &Entry, (start, end, pitch): (u64, u64, u64), why: &str, whose: &str) -> String {
     let rw = if e.write { "WRITE" } else { "read" };
     let what = match e.event {
         Event::Use => format!("{} {rw}", e.kind),
@@ -827,13 +1000,14 @@ fn entry_words(e: &Entry, start: u64, end: u64, pitch: u64, why: &str) -> String
             if pooled { "placed in the alias pool's heap" } else { "memory of its own" }
         ),
         Event::ObjectGone => "title texture object released".to_owned(),
+        Event::View => format!("{} ({})", e.kind, if e.write { "unordered, WRITES" } else { "read" }),
     };
     let place = match rows_of(start, end, pitch, e.from, e.to) {
         Some((a, b, first, last)) => format!(
-            " rows {first}..{last} (bytes {a:#x}..{b:#x} of the photo's memory, title {:#x}..{:#x})",
+            " rows {first}..{last} (bytes {a:#x}..{b:#x} of {whose} memory, title {:#x}..{:#x})",
             e.from, e.to
         ),
-        None if e.from < e.to => format!(" title {:#x}..{:#x} (not over the photo's memory)", e.from, e.to),
+        None if e.from < e.to => format!(" title {:#x}..{:#x} (not over {whose} memory)", e.from, e.to),
         None => String::new(),
     };
     let texture = if e.object != 0 || e.host != 0 {
@@ -854,20 +1028,35 @@ fn entry_words(e: &Entry, start: u64, end: u64, pitch: u64, why: &str) -> String
         was.push_str(&format!(" (its host copy was at {a:#x} before)"));
     }
     let kept = e.why.map(|w| format!(" [kept as {}]", w.words())).unwrap_or_default();
+    let note = e.note.as_deref().map(|n| format!(" {{{n}}}")).unwrap_or_default();
     let context = context_of(e.command, e.pipeline, e.programs.as_deref());
     let at = e.at.map(|l| format!(", asked at {}:{}", file_name(l.file()), l.line())).unwrap_or_default();
-    format!("f{} seq {} list {} {what}{place}{texture}{was}{kept}: {why}; {context}{at}", e.frame, e.seq, e.list)
+    let command = if e.serial != 0 { format!(" command {}", e.serial) } else { String::new() };
+    format!(
+        "f{} seq {} list {}{command} {what}{place}{texture}{note}{was}{kept}: {why}; {context}{at}",
+        e.frame, e.seq, e.list
+    )
 }
 
 /// At photo `nth`'s item at `frame` over `[start, end)` (rows of `pitch`
 /// bytes), title object `object` and host copy `host`: the earlier entries
-/// said, and the photo remembered for the candidate test.
-fn earlier(nth: u32, frame: u64, (start, end, pitch): (u64, u64, u64), object: usize, host: usize, d3d: usize, pooled: bool) {
+/// said, and the photo remembered for the candidate test. Then its draw's
+/// views and uses and their sources ([`draw_sources`]), returned for the
+/// dumps.
+fn earlier(
+    nth: u32,
+    frame: u64,
+    (start, end, pitch): (u64, u64, u64),
+    object: usize,
+    host: usize,
+    d3d: usize,
+    pooled: bool,
+) -> Vec<SourceDump> {
     let since = frame.saturating_sub(BACK);
     let (lines, chosen_n, marks, writes, same) = {
         let mut g = early();
         let Some(early) = g.as_mut() else {
-            return;
+            return Vec::new();
         };
         let mut picked: Vec<(&Entry, &'static str)> = early
             .marks
@@ -921,6 +1110,180 @@ fn earlier(nth: u32, frame: u64, (start, end, pitch): (u64, u64, u64), object: u
     for line in lines {
         tracing::info!("photo watch: photo {nth} earlier: {line}");
     }
+    draw_sources(nth, since, (start, end, pitch), object, host)
+}
+
+/// A texture or placed view a photo's draw read: what it is, its title
+/// range and the console bytes of its rows.
+struct Found {
+    object: usize,
+    host: usize,
+    from: u64,
+    to: u64,
+    pitch: u64,
+    words: String,
+}
+
+/// The commands that wrote photo `nth` (over `[start, end)`, rows of
+/// `pitch` bytes, title object `object`, host copy `host`) from frame
+/// `since` on, the last two: their
+/// views and uses, the views and uses of their lists before them, and the
+/// textures and placed views they read (sources): each said with its host
+/// placement and the entries over it, and remembered as a candidate. The
+/// sources' title memory to dump.
+fn draw_sources(
+    nth: u32,
+    since: u64,
+    (start, end, pitch): (u64, u64, u64),
+    object: usize,
+    host: usize,
+) -> Vec<SourceDump> {
+    let (draw, before, found, serials) = {
+        let mut g = early();
+        let Some(early) = g.as_mut() else {
+            return Vec::new();
+        };
+        let ours = |e: &Entry| (host != 0 && e.host == host) || (object != 0 && e.object == object);
+        // The photo's writes in a command: (command, list, seq).
+        let mut writes: Vec<(u64, u64, u64)> = early
+            .marks
+            .iter()
+            .chain(early.feeds.iter())
+            .filter(|e| e.frame >= since && e.serial != 0 && e.write && e.event == Event::Use && ours(e))
+            .map(|e| (e.serial, e.list, e.seq))
+            .collect();
+        writes.sort_by_key(|w| w.2);
+        writes.dedup_by_key(|w| w.0);
+        let writes = writes[writes.len().saturating_sub(2)..].to_vec();
+        let serials: Vec<u64> = writes.iter().map(|w| w.0).collect();
+        let mut draw: Vec<&Entry> = early.feeds.iter().filter(|e| serials.contains(&e.serial)).collect();
+        draw.sort_by_key(|e| e.seq);
+        draw.dedup_by_key(|e| e.seq);
+        let mut before: Vec<&Entry> = early
+            .feeds
+            .iter()
+            .filter(|e| {
+                e.frame >= since
+                    && !serials.contains(&e.serial)
+                    && writes.iter().any(|&(_, list, seq)| list != 0 && e.list == list && e.seq < seq)
+            })
+            .collect();
+        before.sort_by_key(|e| e.seq);
+        before.dedup_by_key(|e| e.seq);
+        let before = before[before.len().saturating_sub(DRAW_LINES)..].to_vec();
+        // Its sources: what the draw read, else what its list read before
+        // it (a view a draw repeats with the same bindings is noted once).
+        let read = |e: &&Entry| !ours(e) && e.from < e.to && !e.write && e.kind != "constant buffer view";
+        let mut candidates: Vec<&Entry> = draw.iter().copied().filter(read).collect();
+        if candidates.is_empty() {
+            candidates = before.iter().rev().copied().filter(read).collect();
+        }
+        let mut found: Vec<Found> = Vec::new();
+        for e in candidates {
+            if found.len() >= SOURCES_PER_PHOTO {
+                break;
+            }
+            if found.iter().any(|f| f.from == e.from && f.to == e.to && f.object == e.object) {
+                continue;
+            }
+            let pitch = e
+                .desc
+                .as_ref()
+                .and_then(crate::resource::swizzle_and_pitch)
+                .map_or(0, |(_, pitch)| pitch);
+            let swizzle = e.desc.as_ref().and_then(crate::resource::swizzle_and_pitch).map(|(s, _)| s);
+            found.push(Found {
+                object: e.object,
+                host: e.host,
+                from: e.from,
+                to: e.to,
+                pitch,
+                words: format!(
+                    "{}{}{}{}{}",
+                    e.kind,
+                    if e.object != 0 || e.host != 0 {
+                        format!(" of texture {:#x} host copy {:#x}", e.object, e.host)
+                    } else {
+                        String::new()
+                    },
+                    e.desc.as_ref().map(|d| format!(" ({})", crate::resource::desc_words(d))).unwrap_or_default(),
+                    swizzle.map(|s| format!(" console swizzle {s}, rows of {pitch} bytes")).unwrap_or_default(),
+                    e.note.as_deref().map(|n| format!(" {{{n}}}")).unwrap_or_default()
+                ),
+            });
+        }
+        let words = |e: &&Entry, why: &str| entry_words_of(e, (start, end, pitch), why, "the photo's");
+        let draw: Vec<String> = draw.iter().take(DRAW_LINES).map(|e| words(e, "its draw")).collect();
+        let before: Vec<String> = before.iter().map(|e| words(e, "before its draw in its list")).collect();
+        (draw, before, found, serials)
+    };
+    tracing::info!(
+        "photo watch: photo {nth}: the commands that wrote it (the last two from f{since}): {serials:?}; {} of their \
+         views and uses kept, {} of their lists' before them; {} source(s) (textures and placed views read)",
+        draw.len(),
+        before.len(),
+        found.len()
+    );
+    for line in draw {
+        tracing::info!("photo watch: photo {nth} draw: {line}");
+    }
+    for line in before {
+        tracing::info!("photo watch: photo {nth} before its draw: {line}");
+    }
+    let mut dumps = Vec::new();
+    for (k, f) in found.iter().enumerate() {
+        // Remembered for the candidate test, in turn.
+        let slot = SOURCE_NEXT.fetch_add(1, Relaxed) % SOURCES;
+        SOURCE_OBJECTS[slot].store(f.object, Relaxed);
+        SOURCE_HOSTS[slot].store(f.host, Relaxed);
+        SOURCE_RANGES[slot][0].store(f.from, Relaxed);
+        SOURCE_RANGES[slot][1].store(f.to, Relaxed);
+        SOURCE_COUNT.fetch_max(slot + 1, Relaxed);
+        let placement = crate::poolheap::describe(f.from as usize)
+            .unwrap_or_else(|| "not a member of the alias pool's shared layout (memory of its own)".to_owned());
+        tracing::info!(
+            "photo watch: photo {nth} source {k}: {} at title {:#x}..{:#x}; host: {placement}",
+            f.words,
+            f.from,
+            f.to
+        );
+        let lines: Vec<String> = {
+            let g = early();
+            let Some(early) = g.as_ref() else {
+                break;
+            };
+            let mut picked: Vec<(&Entry, &'static str)> = early
+                .marks
+                .iter()
+                .chain(early.writes.iter())
+                .chain(early.feeds.iter().filter(|e| !serials.contains(&e.serial)))
+                .filter_map(|e| chosen(e, f.from, f.to, f.object, f.host, since).map(|why| (e, why)))
+                .collect();
+            picked.sort_by_key(|(e, _)| e.seq);
+            picked.dedup_by_key(|(e, _)| e.seq);
+            let important: Vec<bool> = picked.iter().map(|(e, _)| e.important()).collect();
+            pick(&important, SOURCE_LINES)
+                .into_iter()
+                .map(|i| entry_words_of(picked[i].0, (f.from, f.to, f.pitch), picked[i].1, "the source's"))
+                .collect()
+        };
+        tracing::info!(
+            "photo watch: photo {nth} source {k}: {} entries kept from f{since} over its memory, title object or host \
+             copy, oldest first",
+            lines.len()
+        );
+        for line in lines {
+            tracing::info!("photo watch: photo {nth} source {k} earlier: {line}");
+        }
+        let len = (f.to - f.from).min(SOURCE_BYTES);
+        dumps.push(SourceDump {
+            k,
+            from: f.from,
+            len,
+            words: format!("{}\r\nhost={placement}\r\ntitle_range={:#x}..{:#x}\r\n", f.words, f.from, f.to),
+        });
+    }
+    dumps
 }
 
 // ----- What the recording thread is doing -----
@@ -935,28 +1298,37 @@ thread_local! {
 
 /// The command a list records on this thread, for the lines said meanwhile
 /// ([`command`]); the one before it comes back when it goes.
-pub(crate) struct Command(Option<(&'static str, usize)>);
+pub(crate) struct Command(Option<((&'static str, usize), u64)>);
 
 impl Drop for Command {
     fn drop(&mut self) {
-        if let Some(was) = self.0 {
+        if let Some((was, serial)) = self.0 {
             COMMAND.with(|c| c.set(was));
+            NOW.set(serial);
         }
     }
 }
 
 /// A command of kind `kind` with title pipeline `pipeline` (`None`: the one
 /// of the command around it) is being recorded on this thread. Nothing with
-/// no range watched.
+/// no range watched. One with a pipeline (or `Some(0)`) is numbered anew
+/// ([`SERIAL`]); one inside it is its part.
 #[inline]
 pub(crate) fn command(kind: &'static str, pipeline: Option<usize>) -> Command {
     if !armed() {
         return Command(None);
     }
-    Command(Some(COMMAND.with(|c| {
-        let was = c.get();
-        c.replace((kind, pipeline.unwrap_or(was.1)))
-    })))
+    let serial = NOW.get();
+    if pipeline.is_some() {
+        NOW.set(SERIAL.fetch_add(1, Relaxed) + 1);
+    }
+    Command(Some((
+        COMMAND.with(|c| {
+            let was = c.get();
+            c.replace((kind, pipeline.unwrap_or(was.1)))
+        }),
+        serial,
+    )))
 }
 
 /// The command around a line, in words.
@@ -1013,6 +1385,11 @@ fn access_at(
     }
     if write && len >= LARGE && from_start() {
         large_write(list, kind, from, to, at);
+    } else if from_start() && SOURCE_COUNT.load(Relaxed) != 0 && PastNow::sources().meets(from, to) {
+        // Over a source of an earlier photo's draw: kept whatever its size.
+        let mut e = new_entry(list, Event::Write, kind, write, from, to, Some(at));
+        e.why = Some(Why::Source);
+        put(e, Ring::Marks);
     }
 }
 
@@ -1083,7 +1460,17 @@ fn texture_use_cold(list: &HostList, resource: This, host: usize, wanted: u32) {
     let (two_d, width, height) = crate::resource::plane(&desc);
     let shape = two_d && width == PHOTO_WIDTH && height == PHOTO_HEIGHT;
     let past = if early { PastNow::load() } else { PastNow::none() };
-    let kept = early && (write || shape || past.knows(resource as usize, host) || past.below_an_end(address));
+    let sources = if early { PastNow::sources() } else { PastNow::none() };
+    // In a command: held for [`feed`] whatever it is.
+    let feeding = early && NOW.get() != 0 && !COMMAND.with(Cell::get).0.is_empty();
+    let kept = early
+        && (write
+            || shape
+            || feeding
+            || past.knows(resource as usize, host)
+            || past.below_an_end(address)
+            || sources.knows(resource as usize, host)
+            || sources.below_an_end(address));
     if !below_an_end(address) && !kept {
         return;
     }
@@ -1102,18 +1489,145 @@ fn texture_use_cold(list: &HostList, resource: This, host: usize, wanted: u32) {
     if !early {
         return;
     }
-    let why = candidate(two_d, width, height, resource as usize, host, Some((address, to)), &past.view());
+    let why = candidate(two_d, width, height, resource as usize, host, Some((address, to)), &past.view())
+        .or_else(|| source_of(resource as usize, host, Some((address, to)), &sources));
     let ring = match why {
-        Some(_) => Ring::Marks,
-        None if write && size >= LARGE => Ring::Writes,
-        None => return,
+        Some(_) => Some(Ring::Marks),
+        None if write && size >= LARGE => Some(Ring::Writes),
+        None => None,
     };
+    if ring.is_none() && !feeding {
+        return;
+    }
     let mut e = new_entry(Some(list), Event::Use, kind, write, address, to, None);
     e.object = resource as usize;
     e.host = host;
     e.desc = Some(desc);
     e.why = why;
-    put(e, ring);
+    if feeding {
+        feed(&e, write && shape);
+    }
+    if let Some(ring) = ring {
+        put(e, ring);
+    }
+}
+
+/// A view `view` a command reads or writes through (`kind` its range's, as
+/// the program declares it), and `placed`, the view of a texture object a
+/// placed view stands for, if any (`draw.rs` `readable`): held for the
+/// sources of a photo's draw ([`feed`]).
+#[inline]
+pub(crate) fn view_read(
+    list: &HostList,
+    kind: larp_shader::ResourceType,
+    view: &crate::descriptor::View,
+    placed: Option<&crate::descriptor::View>,
+) {
+    if from_start() && NOW.get() != 0 {
+        view_cold(list, kind, view, placed);
+    }
+}
+
+#[cold]
+fn view_cold(
+    list: &HostList,
+    kind: larp_shader::ResourceType,
+    view: &crate::descriptor::View,
+    placed: Option<&crate::descriptor::View>,
+) {
+    use crate::descriptor::View;
+    if COMMAND.with(Cell::get).0.is_empty() {
+        return;
+    }
+    let (what, write, from, to, resource, desc) = match view {
+        View::Constant(address, size) => {
+            ("constant buffer view", false, *address, address.saturating_add(u64::from(*size).max(1)), 0, None)
+        }
+        View::Shader(resource, _) | View::Unordered(resource, _, _) => {
+            let write = matches!(view, View::Unordered(..));
+            let what = if write { "unordered access view" } else { "shader resource view" };
+            match object_range(*resource) {
+                Some((from, to, desc)) => (what, write, from, to, *resource, Some(desc)),
+                None => (what, write, 0, 0, *resource, None),
+            }
+        }
+        View::Placed(unordered, resource, words) => {
+            let address = u64::from(words[10]) | u64::from(words[11]) << 32;
+            let (desc, buffer) = crate::resource::desc_of_words(resource);
+            let size = if buffer { desc_width(resource) } else { console_size(&desc).unwrap_or(0) };
+            let what = if *unordered { "placed unordered access view" } else { "placed shader resource view" };
+            (what, *unordered, address, address.saturating_add(size.max(1)), 0, (!buffer).then_some(desc))
+        }
+        View::Sampler(_) | View::ConsoleSampler(_) => return,
+    };
+    let mut e = new_entry(Some(list), Event::View, what, write, from, to, None);
+    e.object = resource;
+    e.desc = desc;
+    e.view = Some(Arc::new((kind, view.clone(), placed.cloned())));
+    feed(&e, false);
+}
+
+/// A texture object's console memory, `[from, to)`, and description.
+fn object_range(resource: usize) -> Option<(u64, u64, ResourceDesc)> {
+    crate::resource::texture_memory(resource as This).map(|(at, desc)| {
+        let from = at as u64;
+        (from, from.saturating_add(console_size(&desc).unwrap_or(0).max(1)), desc)
+    })
+}
+
+/// A view's words for the ring ([`feed`], while the command is recorded):
+/// the range's kind, the view's words, and for a placed view what the layer
+/// makes of it.
+fn view_note(
+    (kind, view, placed): &(larp_shader::ResourceType, crate::descriptor::View, Option<crate::descriptor::View>),
+) -> String {
+    use crate::descriptor::View;
+    let note = match view {
+        View::Constant(..) => String::new(),
+        View::Shader(_, words) | View::Unordered(_, _, words) => {
+            let words = format!("view words {:x?}", words.as_ref().map(|w| &w[..]));
+            match view {
+                View::Shader(resource, _) | View::Unordered(resource, _, _) if object_range(*resource).is_none() => {
+                    format!("{words}, no texture memory (a buffer or a handle's)")
+                }
+                _ => words,
+            }
+        }
+        View::Placed(_, resource, words) => {
+            let address = u64::from(words[10]) | u64::from(words[11]) << 32;
+            let (desc, buffer) = crate::resource::desc_of_words(resource);
+            let at = crate::resource::object_at(address);
+            let stands = match placed {
+                Some(View::Shader(r, _)) => match object_range(*r) {
+                    Some((f, t, d)) => format!(
+                        "stands for texture object {r:#x} at {f:#x}..{t:#x} ({})",
+                        crate::resource::desc_words(&d)
+                    ),
+                    None => format!("stands for texture object {r:#x}"),
+                },
+                Some(other) => format!("stands for {other:?}"),
+                None if crate::texevents::takes(view) => {
+                    "the texture events' registry's: its levels read from title memory at its event".to_owned()
+                }
+                None => "no texture object stands for it".to_owned(),
+            };
+            format!(
+                "a view the title placed in memory{}, {stands}; object at its address: {at:?}; console swizzle {}; \
+                 resource words {resource:x?}; view words {words:x?}",
+                if buffer { " (a buffer's)" } else { "" },
+                crate::resource::swizzle_and_pitch(&desc)
+                    .map_or("?".to_owned(), |(s, p)| format!("{s}, rows of {p} bytes")),
+            )
+        }
+        View::Sampler(_) | View::ConsoleSampler(_) => String::new(),
+    };
+    format!("{kind:?} range{}{note}", if note.is_empty() { "" } else { ": " })
+}
+
+/// A buffer's bytes by its description's words (the width).
+fn desc_width(resource: &[u32; 14]) -> u64 {
+    // The width follows the dimension and the alignment (u32, u64 aligned).
+    u64::from(resource[4]) | u64::from(resource[5]) << 32
 }
 
 /// `list` brings `len` bytes at title address `address` of a buffer's host
@@ -1201,6 +1715,7 @@ pub(crate) fn item(
                 later_from: frame,
                 later_done: 0,
                 ran_seen: false,
+                sources: Vec::new(),
             });
             s.watched.len() - 1
         }
@@ -1230,6 +1745,7 @@ pub(crate) fn item(
         later_from: frame,
         later_done: 0,
         ran_seen: false,
+        sources: Vec::new(),
     };
     publish(&s.watched);
     drop(s);
@@ -1248,8 +1764,20 @@ pub(crate) fn item(
     for line in before {
         tracing::info!("photo watch: photo {nth} before the item: {line}");
     }
-    // What the rings kept from the start saw of it before the item.
-    earlier(nth, frame, (start, end, pitch), this as usize, host, d3d, pooled);
+    // What the rings kept from the start saw of it before the item, then
+    // its draw's sources, dumped now and when the copy has run.
+    let sources = earlier(nth, frame, (start, end, pitch), this as usize, host, d3d, pooled);
+    if !sources.is_empty() {
+        let jobs = {
+            let mut s = state();
+            let jobs = source_dumps(&sources, nth, frame, "item-source", &mut s.source_dumps);
+            if let Some(w) = s.watched.iter_mut().find(|w| w.nth == nth) {
+                w.sources = sources;
+            }
+            jobs
+        };
+        write_dumps(jobs);
+    }
 }
 
 /// The copy of texture subresource `subresource` into the item's block
@@ -1355,6 +1883,33 @@ struct Dump {
     height: u32,
     format: u32,
     swizzle: u32,
+    /// A source's raw title memory (`rows` 1 of `row` bytes): its number
+    /// and its sidecar's words.
+    source: Option<(usize, String)>,
+}
+
+/// The dumps of sources `sources` of photo `nth` at `frame`, stage `stage`,
+/// as many as `budget` leaves.
+fn source_dumps(sources: &[SourceDump], nth: u32, frame: u64, stage: &'static str, budget: &mut Budget) -> Vec<Dump> {
+    sources
+        .iter()
+        .filter(|_| budget.take())
+        .map(|s| Dump {
+            nth,
+            frame,
+            stage,
+            from: s.from as usize,
+            block: false,
+            pitch: s.len as usize,
+            row: s.len as usize,
+            rows: 1,
+            width: 0,
+            height: 0,
+            format: 0,
+            swizzle: 0,
+            source: Some((s.k, s.words.clone())),
+        })
+        .collect()
 }
 
 /// The dumps of `w` at `frame`: its block, while the title has not freed
@@ -1381,12 +1936,20 @@ fn dumps_of(
         height: w.height,
         format: w.format,
         swizzle: 0,
+        source: None,
     };
     if let Some(b) = w.block.as_ref().filter(|b| !b.freed)
         && !unread.contains(&(w.nth, true))
         && budget.take()
     {
-        out.push(Dump { from: b.data, pitch: b.pitch as usize, row: b.row as usize, rows: b.rows as usize, ..base });
+        out.push(Dump {
+            from: b.data,
+            pitch: b.pitch as usize,
+            row: b.row as usize,
+            rows: b.rows as usize,
+            source: None,
+            ..base
+        });
     }
     let row = w.block.as_ref().map_or(w.pitch as usize, |b| b.row as usize);
     if !unread.contains(&(w.nth, false)) && budget.take() {
@@ -1398,6 +1961,7 @@ fn dumps_of(
             row: row.min(w.pitch as usize),
             rows: (w.height as usize).min(((w.end - w.start) / w.pitch.max(1)) as usize),
             swizzle: w.swizzle,
+            source: None,
             ..base
         });
     }
@@ -1419,7 +1983,7 @@ fn list_ran_cold(list: &HostList) {
     let mut jobs = Vec::new();
     {
         let mut s = state();
-        let State { watched, touched, dumps, events, unread, .. } = &mut *s;
+        let State { watched, touched, dumps, events, unread, source_dumps: source_dumps_left, .. } = &mut *s;
         if let Some(i) = touched.iter().position(|&(t, _)| t == id) {
             let (_, recorded) = touched.swap_remove(i);
             if events.take() {
@@ -1449,6 +2013,7 @@ fn list_ran_cold(list: &HostList) {
                 w.later_from = frame;
                 w.later_done = 0;
                 dumps_of(w, dumps, unread, frame, ["ran-block", "ran-title"], &mut jobs);
+                jobs.extend(source_dumps(&w.sources, w.nth, frame, "ran-source", source_dumps_left));
             }
         }
     }
@@ -1515,6 +2080,10 @@ fn write_dumps(jobs: Vec<Dump>) {
         } else {
             crate::host::read_title(d.from as *const u8, &mut bytes)
         };
+        if let Some((k, words)) = &d.source {
+            write_source(&d, *k, words, read.then_some(bytes));
+            continue;
+        }
         if !read {
             // Said once per photo and kind; its later dumps of it are not
             // tried ([`dumps_of`]).
@@ -1586,6 +2155,50 @@ fn write_dumps(jobs: Vec<Dump>) {
         if let Err(e) = spawned {
             io_error(dump_dir(), &e);
         }
+    }
+}
+
+/// A source's raw dump `d` (number `k`, sidecar `words`): its bytes
+/// (`None`: its title memory could not be read, said) into a `.bin` file.
+fn write_source(d: &Dump, k: usize, words: &str, bytes: Option<Vec<u8>>) {
+    let name = format!("{}-{k}", dump_name(d.nth, d.frame, d.stage));
+    let Some(bytes) = bytes else {
+        tracing::info!(
+            "photo watch: photo {} f{}: dump {name} not made: the source's title memory at {:#x} could not be read",
+            d.nth,
+            d.frame,
+            d.from
+        );
+        return;
+    };
+    let dir = dump_dir().to_path_buf();
+    let sidecar = format!(
+        "source={words}\r\naddress={:#x}\r\nbytes={}\r\nphoto={}\r\nframe={}\r\nstage={}\r\nnote=raw title memory from \
+         the address (console layout, not detiled)\r\n",
+        d.from,
+        bytes.len(),
+        d.nth,
+        d.frame,
+        d.stage
+    );
+    tracing::info!(
+        "photo watch: photo {} f{}: dump {name}.bin ({} bytes of title memory at {:#x}, raw) into {}",
+        d.nth,
+        d.frame,
+        bytes.len(),
+        d.from,
+        dir.display()
+    );
+    let spawned = std::thread::Builder::new().name("photo watch dump".into()).spawn(move || {
+        let written = std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(dir.join(format!("{name}.bin")), &bytes))
+            .and_then(|()| std::fs::write(dir.join(format!("{name}.txt")), sidecar));
+        if let Err(e) = written {
+            io_error(&dir, &e);
+        }
+    });
+    if let Err(e) = spawned {
+        io_error(dump_dir(), &e);
     }
 }
 
@@ -1810,6 +2423,75 @@ mod tests {
         assert!(at(1, true, 0, 0, 1, 1).important());
         assert!(Entry::bare(1, 0, Event::ObjectGone, "", false, 0, 0).important());
         assert!(Entry::bare(1, 0, Event::HostMade { d3d: 1, pooled: true }, "", false, 0, 0).important());
+    }
+
+    #[test]
+    fn a_command_that_writes_the_photo_s_size_takes_its_list_s_held_views_and_uses_with_it() {
+        let mut r = Recent { photo: 0, held: VecDeque::new() };
+        let entry = |serial: u64, list: u64, kind: &'static str| Entry {
+            serial,
+            ..Entry::bare(1, list, Event::View, kind, false, 0x1000, 0x2000)
+        };
+        // Held: a view of list 7 (command 1), one of list 8, the photo
+        // draw's view (command 2, list 7).
+        assert!(feed_step(&mut r, &entry(1, 7, "a"), false).is_empty());
+        assert!(feed_step(&mut r, &entry(5, 8, "b"), false).is_empty());
+        assert!(feed_step(&mut r, &entry(2, 7, "c"), false).is_empty());
+        // Command 2 writes the photo: list 7's held go with it, in order.
+        let out = feed_step(&mut r, &entry(2, 7, "write"), true);
+        assert_eq!(out.iter().map(|e| e.kind).collect::<Vec<_>>(), vec!["a", "c", "write"]);
+        assert_eq!(r.held.iter().map(|e| e.kind).collect::<Vec<_>>(), vec!["b"]);
+        // The command's further views go at once; another command is held.
+        assert_eq!(feed_step(&mut r, &entry(2, 7, "d"), false).len(), 1);
+        assert!(feed_step(&mut r, &entry(3, 7, "e"), false).is_empty());
+        // Held at most RECENT_HELD.
+        for _ in 0..RECENT_HELD * 2 {
+            feed_step(&mut r, &entry(4, 9, "f"), false);
+        }
+        assert_eq!(r.held.len(), RECENT_HELD);
+    }
+
+    #[test]
+    fn sources_are_kept_by_object_host_copy_or_memory() {
+        let none = PastNow::none();
+        assert_eq!(source_of(1, 2, Some((0x10, 0x20)), &none), None);
+        let mut s = PastNow::none();
+        s.n = 1;
+        s.objects[0] = 0x2b0c5cb1ea0;
+        s.hosts[0] = 0x5000;
+        s.ranges[0] = (0xae000000, 0xae1f6800);
+        assert_eq!(source_of(0x2b0c5cb1ea0, 0, None, &s), Some(Why::Source));
+        assert_eq!(source_of(9, 0x5000, None, &s), Some(Why::Source));
+        // Over its memory by a byte; touching its end is not.
+        assert_eq!(source_of(9, 8, Some((0xae1f67ff, 0xae200000)), &s), Some(Why::Source));
+        assert_eq!(source_of(9, 8, Some((0xae1f6800, 0xae200000)), &s), None);
+        assert!(s.meets(0xae100000, 0xae100001));
+        assert!(!s.meets(0xad000000, 0xae000000));
+        // Not by its shape: a 960x536 texture elsewhere is not a source.
+        assert_eq!(source_of(9, 8, Some((0x10, 0x20)), &s), None);
+    }
+
+    #[test]
+    fn entry_words_say_whose_memory_and_the_command() {
+        let (start, pitch) = (0xae000000u64, 3840u64);
+        let end = start + pitch * 536;
+        let mut e = Entry::bare(3337, 177269, Event::View, "placed shader resource view", false, start, start + 0xf0000);
+        e.serial = 42;
+        e.note = Some(Arc::from("Srv range: a view the title placed in memory"));
+        let s = entry_words_of(&e, (start, end, pitch), "its draw", "the source's");
+        assert!(s.starts_with("f3337 seq 0 list 177269 command 42 placed shader resource view (read) rows 0..255 "), "{s}");
+        assert!(s.contains("of the source's memory"), "{s}");
+        assert!(s.contains("{Srv range: a view the title placed in memory}"), "{s}");
+        assert!(!at(1, false, 0, 0, 1, 1).important());
+        assert!(!e.important());
+    }
+
+    #[test]
+    fn desc_width_reads_a_buffer_s_width_words() {
+        let mut words = [0u32; 14];
+        words[4] = 0x1234_5678;
+        words[5] = 0x9;
+        assert_eq!(desc_width(&words), 0x9_1234_5678);
     }
 
     #[test]

@@ -9719,6 +9719,9 @@ fn readable(
             fresh_placed.as_ref()
         }
     };
+    // `LARP_PHOTO_TRACE`: the views of the draw that writes a phone photo
+    // said with its item (`crate::photowatch`).
+    crate::photowatch::view_read(list, kind, view, placed);
     let view = placed.unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.

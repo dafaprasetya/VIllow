@@ -10,6 +10,36 @@ Why this base (20/12/2026, same save and route, frame generation 2x): in the den
 Larp-Navi v16.7 ran 15.8 fps against 12.4 for VIllow on LumeGX 1.0.9-beta1, rendering 1080p natively (FSR Native AA)
 with the card about 94% busy, while LumeGX at 1280x720 left the card about 63% busy and the processor bound.
 
+## 25/12/2026: phone photo: the draw that writes it only copies a texture; what it reads holds the damage
+What the player's trace showed (`LARP_PHOTO_TRACE=1`, 4 of 4 photos): the photo's texture (960x536 RGBA8, a host
+copy of its own, not in the alias pool) is written by one draw only, of pixel program `618a9eb51df0501d` (vertex
+`0299da0c995b17be`), then copied into the block the title's CPU encodes. Found offline (the hashes are the first 8
+bytes of the BLAKE3 of the container, as `larp translate --list` and the cache's `created-shaders.bin` give them):
+- The program (384 bytes of native code) samples one 2D texture (`image_sample_l`, a table SRV, a sampler of the
+  shader's own: wrap, anisotropic bilinear) at a level from its constants, multiplies it by the vertex colour and a constant colour
+  (`v_mul_legacy_f32`) and exports it packed (`v_cvt_pkrtz_f16_f32`, `compr`). No branch, no position, no
+  derivative, wave, LDS, `med3` or barycentric op; its DXIL (`larp translate --validate`, `LARP_EMIT_DUMP`) is the
+  same operations and validates. Not the translator: the broken rows are in the texture it reads.
+- The broken band read as bytes: rows 0-31 zero, then in each 8x8 cell the first 16 bytes of up to 5 rows and 4 of
+  the 6th (about 84 bytes, alpha not 255), rest zero, up to row 255; rows 256-535 right. That is how a 256-byte
+  record per 8x8 block (an encoder's per-block output, about 84 bytes used) shows when it is detiled with a 32 bpp
+  display swizzle (each 256-byte micro tile is an 8x8 cell, filled 4 texels wide down the left half first), and for
+  a 960-wide 32 bpp source in 64 KiB tiles the band is its first 1 MiB (16 tiles, two rows of 128x128). So the
+  source's memory held 1 MiB of such records, from its start, when its host texture was filled or written: an
+  aliasing of the source with an encoder's output (on the host or in title memory), or a fill of the source from
+  title memory after the title's encoder wrote over it. Which one is not proven yet.
+
+Diagnostics added, off by default (nothing is waited for, flushed or recorded differently):
+- With `LARP_PHOTO_TRACE=1` every command's views (`draw.rs` `readable`: shader, unordered, constant and placed
+  views, with what the layer makes of a placed one) and texture uses are held on the recording thread and kept when a
+  draw, dispatch or clear writes a 960x536 2D texture. At each item the photo's draw is said (`photo N draw: ...`,
+  `before its draw: ...`), and each texture or placed view it read becomes a source: its alias pool placement and
+  the members over it on the host, what of the last 120 frames lay over its memory, title object or host copy
+  (`photo N source K earlier: ...`), and raw dumps of its title memory at the item and when the copy has run
+  (`photo-N-fF-item-source-K.bin`, `ran-source-K.bin`). Sources stay watched for the next photos, with title memory
+  read for a host texture's levels (`crate::texevents`) or written over them kept whatever its size.
+- To test: `play-uji.bat F T`, take 2-3 photos, send `play.log` and the `logs\photo` folder.
+
 ## 24/12/2026: phone photo diagnostics (GPU passes over the photo, raw dumps)
 What is proven: the damage is in the saved photo itself, not in the gallery's display. Every one of 13 saved photos
 (`data\7952987A\storage\GA4xx_<id>`, an "ASAV" PHOTO container holding a 960x536 JPEG from byte 396, plus the

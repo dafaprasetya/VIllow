@@ -1278,6 +1278,17 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             let (at, len) = (at as usize, len as usize);
             let Some(piece) = bytes.get_mut(at..at + len) else { continue };
             let from = address + at as u64;
+            // `LARP_PHOTO_TRACE`: kept over a photo or a source of its draw.
+            if matches!(reader, Reader::Thread | Reader::Drain | Reader::Object) {
+                crate::photowatch::access(
+                    None,
+                    "title memory read for a host texture's levels (crate::texevents)",
+                    false,
+                    from,
+                    len as u64,
+                    || format!("for the host texture of the placed view or texture object at {address:#x}"),
+                );
+            }
             if !crate::host::read_title(from as *const u8, piece) {
                 add(UNREADABLE + reader as usize, 1);
                 #[cfg(feature = "diagnostics")]

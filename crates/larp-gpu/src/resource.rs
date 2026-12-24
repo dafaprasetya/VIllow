@@ -2681,6 +2681,23 @@ pub(crate) fn desc_words(desc: &ResourceDesc) -> String {
     )
 }
 
+/// `LARP_PHOTO_TRACE`: a resource description from its words (a placed
+/// view's), and whether it is a buffer's.
+pub(crate) fn desc_of_words(words: &[u32; 14]) -> (ResourceDesc, bool) {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    (d, d.dimension == BUFFER)
+}
+
+/// `LARP_PHOTO_TRACE`: a texture's console swizzle mode and the bytes of a
+/// row of its first level, by its layout (`None`: not known).
+pub(crate) fn swizzle_and_pitch(desc: &ResourceDesc) -> Option<(u32, u64)> {
+    let t = texture_layout(desc)?;
+    let plane = t.planes.first()?;
+    let mip = plane.layout.mips.first()?;
+    Some((plane.layout.desc.swizzle.0, u64::from(mip.pitch) * u64::from(plane.layout.desc.element_bytes)))
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
