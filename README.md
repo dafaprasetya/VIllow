@@ -132,12 +132,14 @@ launcher's settings from `villow.env` does not cost frames: the same settings re
 - `build.bat`: release build (fat LTO, `-C target-cpu=x86-64-v3`) into `target\villow`, FidelityFX SDK fetched once, runtime files (Agility SDK, FSR, XeSS) copied from a Larp-Navi package, shader replacements from this build.
 - `play.bat`: daily play. Larp-Navi's "Series S NATIVO - Sem cortes" preset with v16.9 MeshEmu sizes, FSR Native AA at 1920x1080 (shown at 1366x768), FG 2x; cache, data and logs in `..\VIllow-data\villow`, log without colour codes and last five runs kept.
 - `play.bat` back to **FSR Native AA** (20/12/2026): with Quality the card went from ~94% to ~76% busy but frame rate did not rise (dense scenes 14.7 vs 15.8 fps Native): the processor is the limit, so Native's smoother picture costs nothing.
-- `play-uji.bat F S P I B`: test switches for the bugs seen 20/12/2026 (also in the Larp-Navi package):
+- `play-uji.bat F S P I B T A N U`: test switches for the bugs seen 20/12/2026 (also in the Larp-Navi package):
   `F` FSR frame generation with Larp-Navi's FSR-only fixes (`LARP_FG_CAR_FIX`, `LARP_FG_CAR_SHADOW`, `LARP_FG_EDGE_FIX`, `LARP_FG_HUDLESS`) instead of XeSS-FG (smeared limbs, cars and minimap);
   `S` `LARP_AMBIENT_SPECULAR=0.35` (wet asphalt reflecting a milky white "sky");
   `P` `LARP_ALIAS_CLEAR_UAV=all` (phone photo with the top third noise from another pooled texture);
   `I` `LARP_FG_SPIN_TAIL_US=1500` (pacer spin, optional, AMER `d553490`);
-  `B` `LARP_FG_FAST_FADE=1` (compare with the ghost/fast motion fade; off by default).
+  `B` `LARP_FG_FAST_FADE=1` (compare with the ghost/fast motion fade; off by default);
+  `T` `LARP_PHOTO_TRACE=1`, `A` `LARP_ALIAS_STRICT=1`, `N` `LARP_ALIAS_SHARE=0` (phone photo investigation);
+  `U` `LARP_UPLOAD_SINGLEFLIGHT=1` (larpcity `e9f4282`, opt-in).
 
 **Results of `play-uji.bat F S P` (20/12/2026, videos `lari.mp4`, `nyetir mobil.mp4`, `galery foto.png`):**
 - `F` kept, now the default of `play.bat`: with FSR frame generation and Larp-Navi's FSR fixes the car no longer smears into a blob and the runner's limbs only ghost lightly (XeSS-FG: limbs and cars smeared, white streaks by the minimap).
@@ -345,12 +347,14 @@ belum tercapai**: kartu 82–88% sibuk, Ryzen 5 2600 yang membatasi.
 - `build.bat`: release build (fat LTO, `-C target-cpu=x86-64-v3`) ke `target\villow`, FidelityFX SDK diambil sekali, runtime (Agility SDK, FSR, XeSS) salin dari paket Larp-Navi, shader-replace dari build ini.
 - `play.bat`: main harian. Preset "Series S NATIVO - Sem cortes" Larp-Navi dgn ukuran MeshEmu v16.9, FSR Native AA 1920x1080 (ditampilkan di 1366x768), FG 2x; cache, data, log di `..\VIllow-data\villow`, log tanpa warna, 5 run terakhir disimpan.
 - `play.bat` kembali ke **FSR Native AA** (20/12/2026): Quality menurunkan kartu ~94% → ~76% sibuk tapi FPS tidak naik (adegan padat 14.7 vs 15.8 fps Native): CPU yang membatasi, Native lebih halus gratis.
-- `play-uji.bat F S P I B`: switch uji bug 20/12/2026 (juga di paket Larp-Navi):
+- `play-uji.bat F S P I B T A N U`: switch uji bug 20/12/2026 (juga di paket Larp-Navi):
   `F` FSR FG + perbaikan Larp-Navi (`LARP_FG_CAR_FIX`, `LARP_FG_CAR_SHADOW`, `LARP_FG_EDGE_FIX`, `LARP_FG_HUDLESS`) instead of XeSS-FG (smeared limbs, cars, minimap);
   `S` `LARP_AMBIENT_SPECULAR=0.35` (aspal basah pantulan milky white "sky");
   `P` `LARP_ALIAS_CLEAR_UAV=all` (foto HP atas noise dari texture pooled lain);
   `I` `LARP_FG_SPIN_TAIL_US=1500` (pacer spin, opsional, AMER `d553490`);
-  `B` `LARP_FG_FAST_FADE=1` (bandingkan dengan fade bayangan/gerak cepat; default mati).
+  `B` `LARP_FG_FAST_FADE=1` (bandingkan dengan fade bayangan/gerak cepat; default mati);
+  `T` `LARP_PHOTO_TRACE=1`, `A` `LARP_ALIAS_STRICT=1`, `N` `LARP_ALIAS_SHARE=0` (investigasi foto HP);
+  `U` `LARP_UPLOAD_SINGLEFLIGHT=1` (larpcity `e9f4282`, opsional).
 
 **Hasil `play-uji.bat F S P` (20/12/2026, video `lari.mp4`, `nyetir mobil.mp4`, `galery foto.png`):**
 - `F` kept, now default `play.bat`: dengan FSR FG + perbaikan Larp-Navi mobil tidak lagi smear jadi blob dan limb runner hanya ghost ringan (XeSS-FG: limbs/cars smeared, white streaks by minimap).
