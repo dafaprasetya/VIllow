@@ -29,7 +29,23 @@
 //!   has run; when the title frees the block.
 //! - Raw dumps ([`DUMPS`] at most): the block and the texture's title memory
 //!   when the copy has run, and every [`EVERY`] frames for [`LATER`] frames,
-//!   into `LARP_PHOTO_TRACE_DIR` (default `%TEMP%\villow-photo`).
+//!   into `LARP_PHOTO_TRACE_DIR` (default `%TEMP%\villow-photo`). A dump
+//!   whose memory cannot be read is said once per photo and not tried again.
+//! - From the start (the first frame with the switch on, VIllow 25/12/2026):
+//!   two rings of fixed size keep what happened before any item, since the
+//!   damage is in the host texture before the block's copy runs. [`MARKS`]
+//!   entries of candidates ([`candidate`]: texture uses of a 960x536 2D
+//!   texture, or of the title object or host copy of an earlier photo, or
+//!   over an earlier photo's memory; host copies made, title objects made and
+//!   released, `crate::resource`), and [`WRITES`] entries of GPU writes by
+//!   address of [`LARGE`] bytes or more (texture writes, buffers declared
+//!   written, what lands after a submission, title-memory copies, read
+//!   backs). At each item, the entries of the last [`BACK`] frames that used
+//!   its host copy or title object, lie over its memory or wrote over it are
+//!   said, oldest first ([`EARLIER_LINES`] at most, writes kept first:
+//!   `photo watch: photo N earlier: ...`). A readback of a candidate before
+//!   the item is not made: it would need a barrier or another list on the
+//!   queue between the title's.
 //!
 //! Not seen: textures and buffers a shader reaches by index in the view heap
 //! without a table (`draw.rs` `heap_buffers` brings buffer spans up to date,
@@ -41,11 +57,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
+use crate::resource::ResourceDesc;
 
 /// Ranges watched at once.
 pub(crate) const RANGES: usize = 4;
@@ -69,9 +89,42 @@ pub(crate) const LEAST: u64 = 1 << 20;
 const LISTS: usize = 256;
 /// Send, run and copy lines said in all.
 const EVENTS: u32 = 2000;
+/// Entries kept from the start of candidates' uses, host copies made and
+/// title objects made or released.
+pub(crate) const MARKS: usize = 16_384;
+/// Entries kept from the start of GPU writes by address of [`LARGE`] bytes
+/// or more.
+pub(crate) const WRITES: usize = 65_536;
+/// The least write by address kept.
+pub(crate) const LARGE: u64 = 64 << 10;
+/// Frames before an item whose entries are looked at.
+pub(crate) const BACK: u64 = 120;
+/// Earlier entries said per photo.
+pub(crate) const EARLIER_LINES: usize = 600;
+/// Earlier photos remembered for the candidate test.
+pub(crate) const PAST: usize = 16;
+/// The phone photo's width and height.
+pub(crate) const PHOTO_WIDTH: u64 = 960;
+pub(crate) const PHOTO_HEIGHT: u32 = 536;
+/// Title objects and host copies remembered with the address each was last
+/// at.
+const KNOWN: usize = 4096;
 
-/// Ranges watched: 0 with the switch off, so every hook returns at once.
+/// Ranges watched, and [`FROM_START`] once the switch is seen on: 0 with the
+/// switch off, so every hook returns at once.
 static ARMED: AtomicUsize = AtomicUsize::new(0);
+/// [`ARMED`]'s bit for the rings kept from the start.
+const FROM_START: usize = 1 << (usize::BITS - 1);
+/// Whether the switch was looked at (the first frame).
+static CHECKED: AtomicBool = AtomicBool::new(false);
+/// Earlier photos, for the hooks' candidate test without a lock: slots
+/// filled, title objects, host copies, console ranges.
+static PAST_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PAST_OBJECTS: [AtomicUsize; PAST] = [const { AtomicUsize::new(0) }; PAST];
+static PAST_HOSTS: [AtomicUsize; PAST] = [const { AtomicUsize::new(0) }; PAST];
+static PAST_RANGES: [[AtomicU64; 2]; PAST] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; PAST];
+/// The rings kept from the start (none with the switch off).
+static EARLY: Mutex<Option<Early>> = Mutex::new(None);
 /// The ranges' bounds, start and end (equal: free), for the hooks' test
 /// without the lock.
 static BOUNDS: [[AtomicU64; 2]; RANGES] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; RANGES];
@@ -88,6 +141,47 @@ pub(crate) fn armed() -> bool {
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the rings are kept from the start.
+#[inline]
+fn from_start() -> bool {
+    ARMED.load(Relaxed) & FROM_START != 0
+}
+
+fn early() -> std::sync::MutexGuard<'static, Option<Early>> {
+    EARLY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The switch looked at once: on, the rings are kept from now on.
+#[cold]
+fn check_switch() {
+    if !CHECKED.swap(true, Relaxed) && crate::poolheap::photo_trace() {
+        start();
+    }
+}
+
+/// The rings made and kept from now on.
+#[cold]
+fn start() {
+    {
+        let mut e = early();
+        if e.is_none() {
+            *e = Some(Early::new());
+        }
+    }
+    // Under the state's lock, as `publish` stores the ranges' count.
+    let s = state();
+    let was = ARMED.fetch_or(FROM_START, Relaxed);
+    drop(s);
+    if was & FROM_START == 0 {
+        tracing::info!(
+            "photo watch: kept from the start: the last {MARKS} uses of candidates (960x536 2D textures, the title \
+             objects and host copies of earlier photos, textures over their memory), host copies and title objects \
+             made or released, and the last {WRITES} GPU writes by address of {LARGE} bytes or more; said for the \
+             last {BACK} frames at each photo's item (`photo watch: photo N earlier: ...`)"
+        );
+    }
 }
 
 // ----- Pure helpers -----
@@ -159,6 +253,130 @@ fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+/// Why a texture is a candidate ([`candidate`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// A 2D texture of the photo's size, any format.
+    Shape,
+    /// The title object of an earlier photo.
+    Object,
+    /// The host copy of an earlier photo.
+    Host,
+    /// Its console memory meets an earlier photo's.
+    Range,
+}
+
+impl Why {
+    fn words(self) -> &'static str {
+        match self {
+            Why::Shape => "a 960x536 2D texture",
+            Why::Object => "the title object of an earlier photo",
+            Why::Host => "the host copy of an earlier photo",
+            Why::Range => "over an earlier photo's memory",
+        }
+    }
+}
+
+/// Earlier photos, as the candidate test takes them.
+pub(crate) struct Past<'a> {
+    pub(crate) objects: &'a [usize],
+    pub(crate) hosts: &'a [usize],
+    pub(crate) ranges: &'a [(u64, u64)],
+}
+
+/// Whether a texture is a candidate, and why: a 2D texture (`two_d`) of
+/// `width` x `height` the photo's size, or title object `object` or host
+/// copy `host` one of an earlier photo's, or console memory `range` meeting
+/// an earlier photo's.
+pub(crate) fn candidate(
+    two_d: bool,
+    width: u64,
+    height: u32,
+    object: usize,
+    host: usize,
+    range: Option<(u64, u64)>,
+    past: &Past<'_>,
+) -> Option<Why> {
+    if two_d && width == PHOTO_WIDTH && height == PHOTO_HEIGHT {
+        return Some(Why::Shape);
+    }
+    if object != 0 && past.objects.contains(&object) {
+        return Some(Why::Object);
+    }
+    if host != 0 && past.hosts.contains(&host) {
+        return Some(Why::Host);
+    }
+    let (from, to) = range?;
+    past.ranges.iter().any(|&(s, e)| s < e && from < e && s < to).then_some(Why::Range)
+}
+
+/// Why an earlier entry is said at an item over `[start, end)` with title
+/// object `object` and host copy `host` (0: none), if it is: one from frame
+/// `since` on that used the host copy or the object, or lies over the
+/// memory.
+pub(crate) fn chosen(e: &Entry, start: u64, end: u64, object: usize, host: usize, since: u64) -> Option<&'static str> {
+    if e.frame < since {
+        return None;
+    }
+    if host != 0 && e.host == host {
+        return Some("its host copy");
+    }
+    if object != 0 && e.object == object {
+        return Some("its title object");
+    }
+    if e.from < e.to && e.from < end && start < e.to {
+        return Some(if e.write { "wrote over its memory" } else { "lies over its memory" });
+    }
+    None
+}
+
+/// Of entries in order whose `important` flags are given, the indexes said
+/// with a cap of `cap`, in order: every important one (the last `cap` of
+/// them if more), then the last others the cap leaves room for.
+pub(crate) fn pick(important: &[bool], cap: usize) -> Vec<usize> {
+    if important.len() <= cap {
+        return (0..important.len()).collect();
+    }
+    let firsts: Vec<usize> = (0..important.len()).filter(|&i| important[i]).collect();
+    let mut out: Vec<usize> = firsts[firsts.len().saturating_sub(cap)..].to_vec();
+    let room = cap - out.len();
+    let others: Vec<usize> = (0..important.len()).filter(|&i| !important[i]).collect();
+    out.extend_from_slice(&others[others.len().saturating_sub(room)..]);
+    out.sort_unstable();
+    out
+}
+
+/// `item` at the end of `ring`, the oldest going when it holds `cap`.
+pub(crate) fn keep<T>(ring: &mut VecDeque<T>, cap: usize, item: T) {
+    while ring.len() >= cap.max(1) {
+        ring.pop_front();
+    }
+    ring.push_back(item);
+}
+
+/// Notes that `key` (0: none) is at `address`: the other address it was at
+/// before, if any. Forgets all when [`KNOWN`] are held.
+pub(crate) fn remember(map: &mut HashMap<usize, u64>, key: usize, address: u64) -> Option<u64> {
+    if key == 0 || address == 0 {
+        return None;
+    }
+    if map.len() >= KNOWN && !map.contains_key(&key) {
+        map.clear();
+    }
+    map.insert(key, address).filter(|&was| was != address)
+}
+
+/// The command around an entry, in words.
+fn context_of(kind: &str, pipeline: usize, programs: Option<&str>) -> String {
+    if kind.is_empty() {
+        "outside a draw or dispatch".to_owned()
+    } else if pipeline == 0 {
+        format!("in a {kind} with no pipeline")
+    } else {
+        format!("in a {kind} of pipeline {pipeline:#x} ({})", programs.unwrap_or("?"))
+    }
+}
+
 // ----- The state -----
 
 /// The item's block, as the watch knows it.
@@ -211,6 +429,9 @@ struct State {
     dumps: Budget,
     /// Send, run and copy lines left to say.
     events: Budget,
+    /// Dumps whose memory could not be read, said once: photo, block (else
+    /// title memory). Not tried again.
+    unread: Vec<(u32, bool)>,
 }
 
 impl State {
@@ -222,6 +443,7 @@ impl State {
             touched: Vec::new(),
             dumps: Budget(DUMPS),
             events: Budget(EVENTS),
+            unread: Vec::new(),
         }
     }
 }
@@ -247,7 +469,7 @@ fn publish(watched: &[Watched]) {
         start.store(s, Relaxed);
         end.store(e, Relaxed);
     }
-    ARMED.store(watched.len(), Relaxed);
+    ARMED.store(watched.len() | (ARMED.load(Relaxed) & FROM_START), Relaxed);
 }
 
 /// Whether `[from, to)` meets a watched range.
@@ -264,6 +486,441 @@ fn below_an_end(from: u64) -> bool {
         let (s, e) = (s.load(Relaxed), e.load(Relaxed));
         s < e && from < e
     })
+}
+
+// ----- The rings kept from the start -----
+
+/// What an entry kept from the start is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Event {
+    /// A texture use (`HostList::uses`).
+    Use,
+    /// A GPU write by address (`access` with a write).
+    Write,
+    /// A title texture object made (`crate::resource` `hand_out_resource`).
+    ObjectMade,
+    /// A title texture's host copy made (`crate::resource` `hosted`): the
+    /// D3D12 resource, and whether it is placed in the alias pool's heap.
+    HostMade { d3d: usize, pooled: bool },
+    /// A title texture object released.
+    ObjectGone,
+}
+
+/// An entry kept from the start.
+#[derive(Clone)]
+pub(crate) struct Entry {
+    seq: u64,
+    frame: u64,
+    /// The host list's recording number (0: none, the layer after a
+    /// submission).
+    list: u64,
+    event: Event,
+    kind: &'static str,
+    write: bool,
+    /// The title range, `[from, to)` (equal: none).
+    from: u64,
+    to: u64,
+    /// The title texture object and its host copy (0: none).
+    object: usize,
+    host: usize,
+    desc: Option<ResourceDesc>,
+    /// The command recorded around it, its title pipeline and programs.
+    command: &'static str,
+    pipeline: usize,
+    programs: Option<Arc<str>>,
+    /// Where the layer asked.
+    at: Option<&'static Location<'static>>,
+    /// Why a candidate (none: a large write).
+    why: Option<Why>,
+    /// The other title address its title object and its host copy were at
+    /// before, if any.
+    was: Option<u64>,
+    host_was: Option<u64>,
+}
+
+impl Entry {
+    /// An entry with nothing but its place and what it touched.
+    fn bare(frame: u64, list: u64, event: Event, kind: &'static str, write: bool, from: u64, to: u64) -> Entry {
+        Entry {
+            seq: 0,
+            frame,
+            list,
+            event,
+            kind,
+            write,
+            from,
+            to,
+            object: 0,
+            host: 0,
+            desc: None,
+            command: "",
+            pipeline: 0,
+            programs: None,
+            at: None,
+            why: None,
+            was: None,
+            host_was: None,
+        }
+    }
+
+    /// Whether it is said before others when the cap is reached ([`pick`]):
+    /// a write, or an object's or host copy's making or end.
+    fn important(&self) -> bool {
+        self.write || self.event != Event::Use
+    }
+}
+
+/// An earlier photo.
+struct PastPhoto {
+    nth: u32,
+    object: usize,
+    host: usize,
+    start: u64,
+    end: u64,
+}
+
+/// The rings kept from the start.
+struct Early {
+    marks: VecDeque<Entry>,
+    writes: VecDeque<Entry>,
+    /// Candidates' title objects and host copies: the address each was last
+    /// at.
+    objects: HashMap<usize, u64>,
+    hosts: HashMap<usize, u64>,
+    photos: VecDeque<PastPhoto>,
+}
+
+impl Early {
+    fn new() -> Early {
+        Early {
+            marks: VecDeque::with_capacity(MARKS),
+            writes: VecDeque::with_capacity(WRITES),
+            objects: HashMap::new(),
+            hosts: HashMap::new(),
+            photos: VecDeque::with_capacity(PAST),
+        }
+    }
+}
+
+/// Which ring an entry goes into.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ring {
+    Marks,
+    Writes,
+}
+
+/// The earlier photos as the hooks read them, without a lock.
+struct PastNow {
+    n: usize,
+    objects: [usize; PAST],
+    hosts: [usize; PAST],
+    ranges: [(u64, u64); PAST],
+}
+
+impl PastNow {
+    fn none() -> PastNow {
+        PastNow { n: 0, objects: [0; PAST], hosts: [0; PAST], ranges: [(0, 0); PAST] }
+    }
+
+    fn load() -> PastNow {
+        let n = PAST_COUNT.load(Relaxed).min(PAST);
+        let mut p = PastNow { n, ..PastNow::none() };
+        for i in 0..n {
+            p.objects[i] = PAST_OBJECTS[i].load(Relaxed);
+            p.hosts[i] = PAST_HOSTS[i].load(Relaxed);
+            p.ranges[i] = (PAST_RANGES[i][0].load(Relaxed), PAST_RANGES[i][1].load(Relaxed));
+        }
+        p
+    }
+
+    fn view(&self) -> Past<'_> {
+        Past { objects: &self.objects[..self.n], hosts: &self.hosts[..self.n], ranges: &self.ranges[..self.n] }
+    }
+
+    /// Whether title object `object` or host copy `host` is an earlier
+    /// photo's.
+    fn knows(&self, object: usize, host: usize) -> bool {
+        let v = self.view();
+        (object != 0 && v.objects.contains(&object)) || (host != 0 && v.hosts.contains(&host))
+    }
+
+    /// Whether something starting at `from` could reach an earlier photo's
+    /// memory.
+    fn below_an_end(&self, from: u64) -> bool {
+        self.view().ranges.iter().any(|&(s, e)| s < e && from < e)
+    }
+}
+
+thread_local! {
+    /// The programs of the last title pipeline an entry named on this
+    /// thread, and the frame: the pipeline is live while a command of it is
+    /// recorded.
+    static PROGRAMS: RefCell<(usize, u64, Option<Arc<str>>)> = const { RefCell::new((0, 0, None)) };
+}
+
+/// Title pipeline `pipeline`'s programs in words, while a command of it is
+/// recorded (`None`: no pipeline).
+fn programs_of(pipeline: usize, frame: u64) -> Option<Arc<str>> {
+    if pipeline == 0 {
+        return None;
+    }
+    PROGRAMS.with_borrow_mut(|c| {
+        if c.0 != pipeline || c.1 != frame || c.2.is_none() {
+            *c = (pipeline, frame, Some(Arc::from(crate::pipeline::programs_words(pipeline as This))));
+        }
+        c.2.clone()
+    })
+}
+
+/// An entry made now on this thread: its frame, list and the command around
+/// it.
+fn new_entry(
+    list: Option<&HostList>,
+    event: Event,
+    kind: &'static str,
+    write: bool,
+    from: u64,
+    to: u64,
+    at: Option<&'static Location<'static>>,
+) -> Entry {
+    let frame = crate::frame::current();
+    let (command, pipeline) = COMMAND.with(Cell::get);
+    Entry {
+        command,
+        pipeline,
+        programs: programs_of(pipeline, frame),
+        at,
+        ..Entry::bare(frame, list.map_or(0, HostList::id), event, kind, write, from, to)
+    }
+}
+
+/// `e` numbered and kept in `ring`; a candidate's title object and host
+/// copy remembered at its address.
+fn put(mut e: Entry, ring: Ring) {
+    let mut g = early();
+    let Some(early) = g.as_mut() else {
+        return;
+    };
+    e.seq = SEQ.fetch_add(1, Relaxed) + 1;
+    if ring == Ring::Marks {
+        e.was = remember(&mut early.objects, e.object, e.from);
+        e.host_was = remember(&mut early.hosts, e.host, e.from);
+    }
+    match ring {
+        Ring::Marks => keep(&mut early.marks, MARKS, e),
+        Ring::Writes => keep(&mut early.writes, WRITES, e),
+    }
+}
+
+/// A texture's bytes in console memory, by its description (cached on this
+/// thread).
+fn console_size(desc: &ResourceDesc) -> Option<u64> {
+    let shape = crate::resource::size_key(desc);
+    SIZES.with_borrow_mut(|sizes| {
+        if sizes.len() > 4096 {
+            sizes.clear();
+        }
+        *sizes.entry(shape).or_insert_with(|| crate::resource::console_bytes(desc))
+    })
+}
+
+/// Whether title texture `object` (host copy `host`, 0: none) at title
+/// `address` described by `desc` is a candidate: why, and its title range.
+fn candidate_of(object: usize, host: usize, address: u64, desc: &ResourceDesc) -> Option<(Why, u64, u64)> {
+    let (two_d, width, height) = crate::resource::plane(desc);
+    let past = PastNow::load();
+    let shape = two_d && width == PHOTO_WIDTH && height == PHOTO_HEIGHT;
+    if !shape && past.n == 0 {
+        return None;
+    }
+    let range = console_size(desc).map(|size| (address, address.saturating_add(size.max(1))));
+    let why = candidate(two_d, width, height, object, host, range, &past.view())?;
+    let (from, to) = range.unwrap_or((address, address));
+    Some((why, from, to))
+}
+
+/// Title texture object `object` at title `address`, described by `desc`,
+/// was made (`crate::resource` `hand_out_resource`): kept if a candidate.
+#[inline]
+pub(crate) fn object_made(object: usize, address: u64, desc: &ResourceDesc) {
+    if from_start() {
+        object_event(object, address, desc, Event::ObjectMade);
+    }
+}
+
+/// Title texture object `object` at title `address` is released
+/// (`crate::resource`'s `Drop`): kept if a candidate.
+#[inline]
+pub(crate) fn object_gone(object: usize, address: u64, desc: &ResourceDesc) {
+    if from_start() {
+        object_event(object, address, desc, Event::ObjectGone);
+    }
+}
+
+#[cold]
+fn object_event(object: usize, address: u64, desc: &ResourceDesc, event: Event) {
+    let Some((why, from, to)) = candidate_of(object, 0, address, desc) else {
+        return;
+    };
+    let mut e = new_entry(None, event, "", false, from, to, None);
+    e.object = object;
+    e.desc = Some(*desc);
+    e.why = Some(why);
+    put(e, Ring::Marks);
+}
+
+/// Title texture `object` at title `address`, described by `desc`, got its
+/// host copy `host` (the `Arc` a list holds), D3D12 resource `texture`
+/// (`crate::resource` `hosted`): kept if a candidate. Every host copy is
+/// made anew (committed, or placed in the alias pool's heap); a title object
+/// made at the address another had, or at another address than its own
+/// before, is said by the entries' `was`.
+#[inline]
+pub(crate) fn host_made(
+    object: usize,
+    address: u64,
+    desc: &ResourceDesc,
+    host: usize,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    if from_start() {
+        host_made_cold(object, address, desc, host, texture);
+    }
+}
+
+#[cold]
+fn host_made_cold(
+    object: usize,
+    address: u64,
+    desc: &ResourceDesc,
+    host: usize,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    let Some((why, from, to)) = candidate_of(object, host, address, desc) else {
+        return;
+    };
+    let event = Event::HostMade { d3d: texture.as_raw() as usize, pooled: crate::poolheap::pooled(texture) };
+    let mut e = new_entry(None, event, "", false, from, to, None);
+    e.object = object;
+    e.host = host;
+    e.desc = Some(*desc);
+    e.why = Some(why);
+    put(e, Ring::Marks);
+}
+
+/// A GPU write by address of [`LARGE`] bytes or more, kept.
+#[cold]
+fn large_write(list: Option<&HostList>, kind: &'static str, from: u64, to: u64, at: &'static Location<'static>) {
+    put(new_entry(list, Event::Write, kind, true, from, to, Some(at)), Ring::Writes);
+}
+
+/// An earlier entry in words, for an item over `[start, end)` of rows of
+/// `pitch` bytes; `why`: why it is said.
+fn entry_words(e: &Entry, start: u64, end: u64, pitch: u64, why: &str) -> String {
+    let rw = if e.write { "WRITE" } else { "read" };
+    let what = match e.event {
+        Event::Use => format!("{} {rw}", e.kind),
+        Event::Write => format!("{} {rw} by address", e.kind),
+        Event::ObjectMade => "title texture object made".to_owned(),
+        Event::HostMade { d3d, pooled } => format!(
+            "host copy made (D3D12 resource {d3d:#x}, {})",
+            if pooled { "placed in the alias pool's heap" } else { "memory of its own" }
+        ),
+        Event::ObjectGone => "title texture object released".to_owned(),
+    };
+    let place = match rows_of(start, end, pitch, e.from, e.to) {
+        Some((a, b, first, last)) => format!(
+            " rows {first}..{last} (bytes {a:#x}..{b:#x} of the photo's memory, title {:#x}..{:#x})",
+            e.from, e.to
+        ),
+        None if e.from < e.to => format!(" title {:#x}..{:#x} (not over the photo's memory)", e.from, e.to),
+        None => String::new(),
+    };
+    let texture = if e.object != 0 || e.host != 0 {
+        format!(
+            " of texture {:#x} host copy {:#x}{}",
+            e.object,
+            e.host,
+            e.desc.as_ref().map(|d| format!(" ({})", crate::resource::desc_words(d))).unwrap_or_default()
+        )
+    } else {
+        String::new()
+    };
+    let mut was = String::new();
+    if let Some(a) = e.was {
+        was.push_str(&format!(" (its title object was at {a:#x} before)"));
+    }
+    if let Some(a) = e.host_was {
+        was.push_str(&format!(" (its host copy was at {a:#x} before)"));
+    }
+    let kept = e.why.map(|w| format!(" [kept as {}]", w.words())).unwrap_or_default();
+    let context = context_of(e.command, e.pipeline, e.programs.as_deref());
+    let at = e.at.map(|l| format!(", asked at {}:{}", file_name(l.file()), l.line())).unwrap_or_default();
+    format!("f{} seq {} list {} {what}{place}{texture}{was}{kept}: {why}; {context}{at}", e.frame, e.seq, e.list)
+}
+
+/// At photo `nth`'s item at `frame` over `[start, end)` (rows of `pitch`
+/// bytes), title object `object` and host copy `host`: the earlier entries
+/// said, and the photo remembered for the candidate test.
+fn earlier(nth: u32, frame: u64, (start, end, pitch): (u64, u64, u64), object: usize, host: usize, d3d: usize, pooled: bool) {
+    let since = frame.saturating_sub(BACK);
+    let (lines, chosen_n, marks, writes, same) = {
+        let mut g = early();
+        let Some(early) = g.as_mut() else {
+            return;
+        };
+        let mut picked: Vec<(&Entry, &'static str)> = early
+            .marks
+            .iter()
+            .chain(early.writes.iter())
+            .filter_map(|e| chosen(e, start, end, object, host, since).map(|why| (e, why)))
+            .collect();
+        picked.sort_by_key(|(e, _)| e.seq);
+        let important: Vec<bool> = picked.iter().map(|(e, _)| e.important()).collect();
+        let lines: Vec<String> = pick(&important, EARLIER_LINES)
+            .into_iter()
+            .map(|i| entry_words(picked[i].0, start, end, pitch, picked[i].1))
+            .collect();
+        let chosen_n = picked.len();
+        let same: Vec<String> = early
+            .photos
+            .iter()
+            .filter_map(|p| {
+                let what = match (object != 0 && p.object == object, host != 0 && p.host == host) {
+                    (true, true) => "its title object and host copy",
+                    (true, false) => "its title object",
+                    (false, true) => "its host copy",
+                    (false, false) => return None,
+                };
+                Some(format!("photo {} at {:#x}..{:#x} had {what}", p.nth, p.start, p.end))
+            })
+            .collect();
+        let (marks, writes) = (early.marks.len(), early.writes.len());
+        // Remembered for the candidate test.
+        let slot = (nth as usize).wrapping_sub(1) % PAST;
+        PAST_OBJECTS[slot].store(object, Relaxed);
+        PAST_HOSTS[slot].store(host, Relaxed);
+        PAST_RANGES[slot][0].store(start, Relaxed);
+        PAST_RANGES[slot][1].store(end, Relaxed);
+        PAST_COUNT.fetch_max((slot + 1).min(PAST), Relaxed);
+        keep(&mut early.photos, PAST, PastPhoto { nth, object, host, start, end });
+        (lines, chosen_n, marks, writes, same)
+    };
+    tracing::info!(
+        "photo watch: photo {nth}: title object {object:#x}, host copy {host:#x} (D3D12 resource {d3d:#x}, {}); {}",
+        if pooled { "placed in the alias pool's heap" } else { "memory of its own" },
+        if same.is_empty() { "no earlier photo had the same title object or host copy".to_owned() } else { same.join("; ") }
+    );
+    tracing::info!(
+        "photo watch: photo {nth}: {chosen_n} entries kept from f{since} (the last {BACK} frames; {marks} candidate \
+         entries and {writes} large writes kept in all) used its host copy or title object, lie over its memory or \
+         wrote over it; {} said, oldest first{}",
+        lines.len(),
+        if lines.len() < chosen_n { " (writes, makings and releases first, then the latest reads)" } else { "" }
+    );
+    for line in lines {
+        tracing::info!("photo watch: photo {nth} earlier: {line}");
+    }
 }
 
 // ----- What the recording thread is doing -----
@@ -322,15 +979,40 @@ fn context_words() -> String {
 /// A GPU access the layer sees: `len` bytes at title address `from`,
 /// written or read, by `list` (none: the layer after a submission), of kind
 /// `kind`, `what` saying more. Said or kept in the ring where it meets a
-/// watched range.
+/// watched range; a write of [`LARGE`] bytes or more is kept from the start
+/// with where it was asked (the caller).
 #[inline]
-pub(crate) fn access(list: Option<&HostList>, kind: &str, write: bool, from: u64, len: u64, what: impl FnOnce() -> String) {
-    if !armed() {
-        return;
+#[track_caller]
+pub(crate) fn access(
+    list: Option<&HostList>,
+    kind: &'static str,
+    write: bool,
+    from: u64,
+    len: u64,
+    what: impl FnOnce() -> String,
+) {
+    if armed() {
+        access_at(list, kind, write, from, len, Location::caller(), what);
     }
+}
+
+/// [`access`], asked at `at`.
+#[inline]
+fn access_at(
+    list: Option<&HostList>,
+    kind: &'static str,
+    write: bool,
+    from: u64,
+    len: u64,
+    at: &'static Location<'static>,
+    what: impl FnOnce() -> String,
+) {
     let to = from.saturating_add(len.max(1));
     if meets(from, to) {
         access_cold(list, kind, write, from, to, what());
+    }
+    if write && len >= LARGE && from_start() {
+        large_write(list, kind, from, to, at);
     }
 }
 
@@ -379,42 +1061,59 @@ fn access_cold(list: Option<&HostList>, kind: &str, write: bool, from: u64, to: 
     }
 }
 
-/// `list` is about to use title texture `resource` in legacy state
-/// `wanted` (`HostList::uses`).
+/// `list` is about to use title texture `resource`, whose host copy is
+/// `host` (the `Arc`'s address), in legacy state `wanted`
+/// (`HostList::uses`).
 #[inline]
-pub(crate) fn texture_use(list: &HostList, resource: This, wanted: u32) {
+pub(crate) fn texture_use(list: &HostList, resource: This, host: usize, wanted: u32) {
     if armed() {
-        texture_use_cold(list, resource, wanted);
+        texture_use_cold(list, resource, host, wanted);
     }
 }
 
 #[cold]
-fn texture_use_cold(list: &HostList, resource: This, wanted: u32) {
+fn texture_use_cold(list: &HostList, resource: This, host: usize, wanted: u32) {
     let Some((address, desc)) = crate::resource::texture_memory(resource) else {
         return;
     };
     let address = address as u64;
-    if !below_an_end(address) {
+    let (kind, write) = state_words(wanted);
+    // The tests that need no size first.
+    let early = from_start();
+    let (two_d, width, height) = crate::resource::plane(&desc);
+    let shape = two_d && width == PHOTO_WIDTH && height == PHOTO_HEIGHT;
+    let past = if early { PastNow::load() } else { PastNow::none() };
+    let kept = early && (write || shape || past.knows(resource as usize, host) || past.below_an_end(address));
+    if !below_an_end(address) && !kept {
         return;
     }
-    let shape = crate::resource::size_key(&desc);
-    let size = SIZES.with_borrow_mut(|sizes| {
-        if sizes.len() > 4096 {
-            sizes.clear();
-        }
-        *sizes.entry(shape).or_insert_with(|| crate::resource::console_bytes(&desc))
-    });
-    let Some(size) = size else {
+    let Some(size) = console_size(&desc) else {
         return;
     };
-    let (kind, write) = state_words(wanted);
-    access(Some(list), kind, write, address, size, || {
-        format!(
+    let to = address.saturating_add(size.max(1));
+    if meets(address, to) {
+        let what = format!(
             "of texture {:#x} ({}) at {address:#x}+{size:#x}",
             resource as usize,
             crate::resource::desc_words(&desc)
-        )
-    });
+        );
+        access_cold(Some(list), kind, write, address, to, what);
+    }
+    if !early {
+        return;
+    }
+    let why = candidate(two_d, width, height, resource as usize, host, Some((address, to)), &past.view());
+    let ring = match why {
+        Some(_) => Ring::Marks,
+        None if write && size >= LARGE => Ring::Writes,
+        None => return,
+    };
+    let mut e = new_entry(Some(list), Event::Use, kind, write, address, to, None);
+    e.object = resource as usize;
+    e.host = host;
+    e.desc = Some(desc);
+    e.why = why;
+    put(e, ring);
 }
 
 /// `list` brings `len` bytes at title address `address` of a buffer's host
@@ -429,9 +1128,11 @@ pub(crate) fn buffer_use(
     len: u64,
     at: &'static std::panic::Location<'static>,
 ) {
-    access(Some(list), kind, write, address, len, || {
-        format!("of a buffer's host copy, asked at {}:{}", file_name(at.file()), at.line())
-    });
+    if armed() {
+        access_at(Some(list), kind, write, address, len, at, || {
+            format!("of a buffer's host copy, asked at {}:{}", file_name(at.file()), at.line())
+        });
+    }
 }
 
 /// A readback item over card-written texture `this` gets its block at
@@ -466,6 +1167,16 @@ pub(crate) fn item(
     }
     let end = start + bytes;
     let frame = crate::frame::current();
+    // (An item before the first frame: the rings from now on.)
+    if !from_start() {
+        self::start();
+    }
+    // Its host copy, asked without counting as a use, before the locks.
+    let copy = crate::resource::host_copy_made(this);
+    let host = copy.as_ref().map_or(0, |c| Arc::as_ptr(c) as usize);
+    let d3d = copy.as_ref().map_or(0, |c| c.texture.as_raw() as usize);
+    let pooled = copy.as_ref().is_some_and(|c| crate::poolheap::pooled(&c.texture));
+    drop(copy);
     let mut s = state();
     s.photos += 1;
     let nth = s.photos;
@@ -537,6 +1248,8 @@ pub(crate) fn item(
     for line in before {
         tracing::info!("photo watch: photo {nth} before the item: {line}");
     }
+    // What the rings kept from the start saw of it before the item.
+    earlier(nth, frame, (start, end, pitch), this as usize, host, d3d, pooled);
 }
 
 /// The copy of texture subresource `subresource` into the item's block
@@ -645,8 +1358,16 @@ struct Dump {
 }
 
 /// The dumps of `w` at `frame`: its block, while the title has not freed
-/// it, and its title memory; as many as the budget leaves.
-fn dumps_of(w: &Watched, budget: &mut Budget, frame: u64, stages: [&'static str; 2], out: &mut Vec<Dump>) {
+/// it, and its title memory; as many as the budget leaves, none of a kind
+/// already found unreadable for the photo (`unread`: photo, block).
+fn dumps_of(
+    w: &Watched,
+    budget: &mut Budget,
+    unread: &[(u32, bool)],
+    frame: u64,
+    stages: [&'static str; 2],
+    out: &mut Vec<Dump>,
+) {
     let base = Dump {
         nth: w.nth,
         frame,
@@ -662,12 +1383,13 @@ fn dumps_of(w: &Watched, budget: &mut Budget, frame: u64, stages: [&'static str;
         swizzle: 0,
     };
     if let Some(b) = w.block.as_ref().filter(|b| !b.freed)
+        && !unread.contains(&(w.nth, true))
         && budget.take()
     {
         out.push(Dump { from: b.data, pitch: b.pitch as usize, row: b.row as usize, rows: b.rows as usize, ..base });
     }
     let row = w.block.as_ref().map_or(w.pitch as usize, |b| b.row as usize);
-    if budget.take() {
+    if !unread.contains(&(w.nth, false)) && budget.take() {
         out.push(Dump {
             stage: stages[1],
             from: w.start as usize,
@@ -697,7 +1419,7 @@ fn list_ran_cold(list: &HostList) {
     let mut jobs = Vec::new();
     {
         let mut s = state();
-        let State { watched, touched, dumps, events, .. } = &mut *s;
+        let State { watched, touched, dumps, events, unread, .. } = &mut *s;
         if let Some(i) = touched.iter().position(|&(t, _)| t == id) {
             let (_, recorded) = touched.swap_remove(i);
             if events.take() {
@@ -726,7 +1448,7 @@ fn list_ran_cold(list: &HostList) {
                 w.ran_seen = true;
                 w.later_from = frame;
                 w.later_done = 0;
-                dumps_of(w, dumps, frame, ["ran-block", "ran-title"], &mut jobs);
+                dumps_of(w, dumps, unread, frame, ["ran-block", "ran-title"], &mut jobs);
             }
         }
     }
@@ -734,11 +1456,14 @@ fn list_ran_cold(list: &HostList) {
 }
 
 /// A frame began (`crate::frame`): the later dumps due, and the end of an
-/// episode said.
+/// episode said. The first frame looks at the switch (the rings kept from
+/// the start).
 #[inline]
 pub(crate) fn frame_began(frame: u64) {
     if armed() {
         frame_began_cold(frame);
+    } else if !CHECKED.load(Relaxed) {
+        check_switch();
     }
 }
 
@@ -747,7 +1472,7 @@ fn frame_began_cold(frame: u64) {
     let mut jobs = Vec::new();
     {
         let mut s = state();
-        let State { watched, dumps, .. } = &mut *s;
+        let State { watched, dumps, unread, .. } = &mut *s;
         for w in watched.iter_mut() {
             if !w.ended_said && frame > w.live_until {
                 w.ended_said = true;
@@ -761,7 +1486,7 @@ fn frame_began_cold(frame: u64) {
             }
             if u64::from(w.later_done) < LATER / EVERY && frame >= w.later_from + EVERY * (u64::from(w.later_done) + 1) {
                 w.later_done += 1;
-                dumps_of(w, dumps, frame, ["later-block", "later-title"], &mut jobs);
+                dumps_of(w, dumps, unread, frame, ["later-block", "later-title"], &mut jobs);
             }
         }
     }
@@ -791,14 +1516,28 @@ fn write_dumps(jobs: Vec<Dump>) {
             crate::host::read_title(d.from as *const u8, &mut bytes)
         };
         if !read {
-            tracing::info!(
-                "photo watch: photo {} f{}: dump {} not made: the {} at {:#x} could not be read",
-                d.nth,
-                d.frame,
-                d.stage,
-                if d.block { "block (freed meanwhile)" } else { "title memory" },
-                d.from
-            );
+            // Said once per photo and kind; its later dumps of it are not
+            // tried ([`dumps_of`]).
+            let first = {
+                let mut s = state();
+                let first = !s.unread.contains(&(d.nth, d.block));
+                if first {
+                    s.unread.push((d.nth, d.block));
+                }
+                first
+            };
+            if first {
+                tracing::info!(
+                    "photo watch: photo {} f{}: dump {} not made: the {} at {:#x} could not be read (said once for \
+                     this photo; its later dumps of the {} are left out)",
+                    d.nth,
+                    d.frame,
+                    d.stage,
+                    if d.block { "block (freed meanwhile)" } else { "title memory" },
+                    d.from,
+                    if d.block { "block" } else { "title memory" }
+                );
+            }
             continue;
         }
         let packed = pack_rows(&bytes, d.pitch, d.row, d.rows);
@@ -943,6 +1682,134 @@ mod tests {
         note_list(&mut fresh, 1, 60);
         assert_eq!(fresh.len(), LISTS);
         assert!(!fresh.iter().any(|&(l, _)| l == 1));
+    }
+
+    const NONE: Past<'static> = Past { objects: &[], hosts: &[], ranges: &[] };
+
+    #[test]
+    fn candidates_are_the_photo_size_or_an_earlier_photo_s_object_copy_or_memory() {
+        // A 960x536 2D texture of any format, with nothing earlier.
+        assert_eq!(candidate(true, 960, 536, 1, 2, None, &NONE), Some(Why::Shape));
+        assert_eq!(candidate(true, 960, 536, 0, 0, Some((0x10, 0x20)), &NONE), Some(Why::Shape));
+        // Not 2D, or another size: not by its shape.
+        assert_eq!(candidate(false, 960, 536, 1, 2, None, &NONE), None);
+        assert_eq!(candidate(true, 536, 536, 1, 2, None, &NONE), None);
+        assert_eq!(candidate(true, 1920, 1080, 1, 2, Some((0x10, 0x20)), &NONE), None);
+        let past = Past { objects: &[0x2062a8208c0], hosts: &[0x5000], ranges: &[(0xaeca10000, 0xaecc06800)] };
+        // The title object or host copy of an earlier photo, whatever its size.
+        assert_eq!(candidate(true, 1920, 1080, 0x2062a8208c0, 0, None, &past), Some(Why::Object));
+        assert_eq!(candidate(false, 64, 64, 7, 0x5000, None, &past), Some(Why::Host));
+        // Over an earlier photo's memory, by a byte; touching its ends is not.
+        assert_eq!(candidate(true, 64, 64, 7, 8, Some((0xaecc067ff, 0xaecc06900)), &past), Some(Why::Range));
+        assert_eq!(candidate(true, 64, 64, 7, 8, Some((0xaecc06800, 0xaecc06900)), &past), None);
+        assert_eq!(candidate(true, 64, 64, 7, 8, Some((0xaec000000, 0xaeca10000)), &past), None);
+        // No object or host copy (0) never matches a remembered 0.
+        let zeros = Past { objects: &[0], hosts: &[0], ranges: &[(0, 0)] };
+        assert_eq!(candidate(true, 64, 64, 0, 0, Some((0, 0x100)), &zeros), None);
+    }
+
+    fn at(frame: u64, write: bool, from: u64, to: u64, object: usize, host: usize) -> Entry {
+        Entry { object, host, ..Entry::bare(frame, 1, Event::Use, "shader read", write, from, to) }
+    }
+
+    #[test]
+    fn earlier_entries_are_chosen_by_host_copy_object_or_memory_within_the_frames() {
+        let (start, end) = (0xadee10000u64, 0xadf006800u64);
+        let since = 3759 - BACK;
+        // Its host copy, then its title object, before the memory.
+        assert_eq!(chosen(&at(3700, false, 0, 0, 9, 0x5000), start, end, 0x2062a8208c0, 0x5000, since), Some("its host copy"));
+        assert_eq!(
+            chosen(&at(3700, true, start, end, 0x2062a8208c0, 0), start, end, 0x2062a8208c0, 0x5000, since),
+            Some("its title object")
+        );
+        // Over its memory: a write, a read.
+        assert_eq!(chosen(&at(3700, true, start - 0x100, start + 1, 9, 8), start, end, 1, 2, since), Some("wrote over its memory"));
+        assert_eq!(chosen(&at(3700, false, end - 1, end + 0x100, 9, 8), start, end, 1, 2, since), Some("lies over its memory"));
+        // Too old, elsewhere, or touching an end only.
+        assert_eq!(chosen(&at(since - 1, true, start, end, 1, 2), start, end, 1, 2, since), None);
+        assert_eq!(chosen(&at(3700, true, end, end + 0x100, 9, 8), start, end, 1, 2, since), None);
+        assert_eq!(chosen(&at(3700, true, start - 0x100, start, 9, 8), start, end, 1, 2, since), None);
+        // An item with no host copy (0) does not take entries with none.
+        assert_eq!(chosen(&at(3700, false, 0, 0, 9, 0), start, end, 1, 0, since), None);
+    }
+
+    #[test]
+    fn pick_keeps_every_write_first_then_the_latest_reads_in_order() {
+        // Under the cap: all.
+        assert_eq!(pick(&[false, true, false], 5), vec![0, 1, 2]);
+        // Over it: the writes (1, 4), then the latest read (5).
+        assert_eq!(pick(&[false, true, false, false, true, false], 3), vec![1, 4, 5]);
+        // More writes than the cap: the latest writes only.
+        assert_eq!(pick(&[true, true, false, true, true], 2), vec![3, 4]);
+        // Reads only: the latest.
+        assert_eq!(pick(&[false; 6], 2), vec![4, 5]);
+        assert!(pick(&[], 3).is_empty());
+        assert_eq!(pick(&[true; 1000], EARLIER_LINES).len(), EARLIER_LINES);
+    }
+
+    #[test]
+    fn keep_holds_at_most_the_cap_dropping_the_oldest() {
+        let mut ring = VecDeque::new();
+        for i in 0..10 {
+            keep(&mut ring, 4, i);
+        }
+        assert_eq!(ring.iter().copied().collect::<Vec<_>>(), vec![6, 7, 8, 9]);
+        let mut one = VecDeque::new();
+        keep(&mut one, 0, 1);
+        keep(&mut one, 0, 2);
+        assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn remember_says_another_address_a_key_had() {
+        let mut map = HashMap::new();
+        // Photo 1 then photo 2: one title object at two addresses.
+        assert_eq!(remember(&mut map, 0x2062a8208c0, 0xaeca10000), None);
+        assert_eq!(remember(&mut map, 0x2062a8208c0, 0xaeca10000), None);
+        assert_eq!(remember(&mut map, 0x2062a8208c0, 0xadee10000), Some(0xaeca10000));
+        assert_eq!(remember(&mut map, 0, 0x1000), None);
+        assert_eq!(remember(&mut map, 5, 0), None);
+        // Full: forgotten, then counted anew.
+        for k in 1..=KNOWN {
+            remember(&mut map, k + 0x1_0000, 0x1000);
+        }
+        assert!(map.len() <= KNOWN);
+    }
+
+    #[test]
+    fn entry_words_give_the_rows_of_the_photo() {
+        let (start, pitch) = (0xaeca10000u64, 3840u64);
+        let end = start + pitch * 536;
+        let mut e = at(3650, true, start + 40 * pitch, start + 256 * pitch, 0x2062a8208c0, 0x5000);
+        e.seq = 12;
+        e.kind = "unordered access";
+        e.why = Some(Why::Shape);
+        let s = entry_words(&e, start, end, pitch, "its host copy");
+        assert!(s.starts_with("f3650 seq 12 list 1 unordered access WRITE rows 40..255 "), "{s}");
+        assert!(s.contains("of texture 0x2062a8208c0 host copy 0x5000"), "{s}");
+        assert!(s.contains("[kept as a 960x536 2D texture]: its host copy; outside a draw or dispatch"), "{s}");
+        // A write elsewhere: no rows.
+        let mut w = Entry::bare(3651, 0, Event::Write, "buffer write (declared written by the GPU)", true, 0x1000, 0x20000);
+        w.command = "dispatch";
+        w.pipeline = 0xabc;
+        w.programs = Some(Arc::from("compute 0123abcd"));
+        let s = entry_words(&w, start, end, pitch, "wrote over its memory");
+        assert!(s.contains("WRITE by address title 0x1000..0x20000 (not over the photo's memory)"), "{s}");
+        assert!(s.ends_with("in a dispatch of pipeline 0xabc (compute 0123abcd)"), "{s}");
+        // A host copy made.
+        let mut h = Entry::bare(3600, 0, Event::HostMade { d3d: 0x77, pooled: false }, "", false, start, end);
+        h.was = Some(0xaeca10000);
+        let s = entry_words(&h, start, end, pitch, "its title object");
+        assert!(s.contains("host copy made (D3D12 resource 0x77, memory of its own) rows 0..535"), "{s}");
+        assert!(s.contains("(its title object was at 0xaeca10000 before)"), "{s}");
+    }
+
+    #[test]
+    fn important_entries_are_writes_and_object_events() {
+        assert!(!at(1, false, 0, 0, 1, 1).important());
+        assert!(at(1, true, 0, 0, 1, 1).important());
+        assert!(Entry::bare(1, 0, Event::ObjectGone, "", false, 0, 0).important());
+        assert!(Entry::bare(1, 0, Event::HostMade { d3d: 1, pooled: true }, "", false, 0, 0).important());
     }
 
     #[test]

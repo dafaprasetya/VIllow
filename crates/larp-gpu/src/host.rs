@@ -13291,7 +13291,7 @@ impl HostList {
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         const DEPTH_STENCIL_FLAG: u32 = 0x2;
         // `LARP_PHOTO_TRACE`: a use over a phone photo's memory said.
-        crate::photowatch::texture_use(self, resource, wanted);
+        crate::photowatch::texture_use(self, resource, std::sync::Arc::as_ptr(copy) as usize, wanted);
         if wanted & WRITE_STATES != 0
             && self.has_twin_kept.load(Ordering::Relaxed)
             && copy.flags() & DEPTH_STENCIL_FLAG != 0

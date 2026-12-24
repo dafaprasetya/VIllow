@@ -1835,6 +1835,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         COPIES_MADE.fetch_add(1, Relaxed);
         let host = std::sync::Arc::new(host);
+        // `LARP_PHOTO_TRACE`: a phone photo candidate's host copy made, kept
+        // (`crate::photowatch`).
+        if crate::photowatch::armed() && !matches!(r.backing, Backing::Handle(_)) {
+            crate::photowatch::host_made(
+                this as usize,
+                r.data() as u64,
+                &r.desc,
+                std::sync::Arc::as_ptr(&host) as usize,
+                &host.texture,
+            );
+        }
         // A texture of the title's events: filled whole from title memory
         // now (what its last event left there), ahead of the next
         // submission, and fed from then on. Under the lock: a thread that
@@ -2642,6 +2653,13 @@ pub(crate) fn size_key(desc: &ResourceDesc) -> [u64; 4] {
     ]
 }
 
+/// `LARP_PHOTO_TRACE` (`crate::photowatch`'s candidates): whether a texture
+/// is 2D, its width and its height.
+pub(crate) fn plane(desc: &ResourceDesc) -> (bool, u64, u32) {
+    const TEXTURE_2D: u32 = 3;
+    (desc.dimension == TEXTURE_2D, desc.width, desc.height)
+}
+
 /// `LARP_PHOTO_TRACE`: a texture's bytes in console memory, as its layout
 /// gives them ([`texture_layout`]).
 pub(crate) fn console_bytes(desc: &ResourceDesc) -> Option<u64> {
@@ -2714,6 +2732,11 @@ fn hand_out_resource(
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
+        // `LARP_PHOTO_TRACE`: a phone photo candidate's object made, kept
+        // (`crate::photowatch`).
+        if crate::photowatch::armed() && !matches!(resource.backing, Backing::Handle(_)) {
+            crate::photowatch::object_made(at, resource.data() as u64, &desc);
+        }
         if !fills(&desc) {
             TARGETS_AT
                 .lock()
@@ -2769,6 +2792,11 @@ impl Drop for Resource {
         // it does so under its lock.
         if self.desc.dimension != BUFFER {
             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
+            // `LARP_PHOTO_TRACE`: a phone photo candidate's object released,
+            // kept (`crate::photowatch`).
+            if crate::photowatch::armed() && !matches!(self.backing, Backing::Handle(_)) {
+                crate::photowatch::object_gone(std::ptr::from_ref::<Resource>(self) as usize, self.data() as u64, &self.desc);
+            }
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());

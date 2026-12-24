@@ -33,6 +33,12 @@ This build only adds diagnostics, off by default (nothing is waited for, flushed
 - Not seen by the watch (said in `photowatch.rs`): textures and buffers a shader reaches by index in the view heap
   without a table, uses a draw repeats with the same bindings in one list (the first is said), and the title's CPU
   reads of the block.
+- 25/12: the player's dumps showed the host texture already broken when the block's copy runs, with nothing seen
+  writing it (the watch began at the item). With `LARP_PHOTO_TRACE=1` the watch now keeps fixed rings from the first
+  frame (uses of 960x536 textures and of earlier photos' objects, host copies and memory; host copies and title
+  objects made or released; GPU writes by address of 64 KiB or more) and says, at each item, what of the last 120
+  frames touched its host copy, title object or memory (`photo watch: photo N earlier: ...`, 600 lines at most), and
+  whether an earlier photo had the same title object or host copy; an unreadable dump is said once per photo.
 
 ## 24/12/2026: phone photo / regions investigation (1.1.2 candidate)
 Two open bugs, also in the original Larp-Navi package: the phone gallery's photos show coloured noise over their top
