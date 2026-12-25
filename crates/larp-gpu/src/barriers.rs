@@ -376,6 +376,13 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     }
 }
 
+/// One `Barrier` call of the global barrier `g` into a list
+/// (`crate::itemcopy`, `LARP_ITEM_COPY_BARRIER`: before a copy into a
+/// readback item's block in a title's list).
+pub(crate) fn record_global(list7: &ID3D12GraphicsCommandList7, g: Global) {
+    record(list7, &[g], &[]);
+}
+
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
@@ -2181,6 +2188,25 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.widen();
         read.host_access();
         read.coalesce_globals();
+        // `LARP_PHOTO_TRACE`: the call's entries as the host records them, of
+        // the phone photos' host textures and, in a list that just drew one,
+        // its global ones (`crate::photowatch::barriers`).
+        if crate::photowatch::armed() {
+            let textures: Vec<crate::photowatch::BarrierSeen<'_>> = read
+                .textures
+                .iter()
+                .zip(&read.says)
+                .map(|(t, &(at, _))| crate::photowatch::BarrierSeen {
+                    copy: &read.copies[at],
+                    layout: t.layout,
+                    sync: t.sync,
+                    access: t.access,
+                    flags: t.flags,
+                })
+                .collect();
+            let globals: Vec<([u32; 2], [u32; 2])> = read.kept.iter().map(|g| (g.sync, g.access)).collect();
+            crate::photowatch::barriers(list, &globals, &textures);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {

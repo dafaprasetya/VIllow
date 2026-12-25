@@ -67,6 +67,20 @@
 //!   or written over them is kept (`crate::texevents`' reads of a placed
 //!   view's levels say so).
 //!
+//! - The barriers (VIllow 25/12/2026, `crate::itemcopy`: the broken rows are
+//!   the photo texture's own compressed blocks read raw, proven on the
+//!   card). Each title barrier entry of a 960x536 2D host texture or of a
+//!   photo's or source's host copy, and each global entry in the list of
+//!   the last command that drew a 960x536 2D texture, as the host records
+//!   it ([`barriers`]). At the copy into the block: the photo's host layout
+//!   there, whether `LARP_ITEM_COPY_BARRIER` put a barrier before it, and
+//!   its uses and barriers and its list's global barriers of that frame and
+//!   the one before (`photo N at its copy: ...`, [`block_copy`]).
+//! - The members the alias pool's layout puts over a source on the host
+//!   (`crate::poolheap::over`): their writes of the last [`OVER_FRAMES`]
+//!   frames with the source's own uses, by seq (`photo N source K over:
+//!   ...`).
+//!
 //! Not seen: textures and buffers a shader reaches by index in the view heap
 //! without a table (`draw.rs` `heap_buffers` brings buffer spans up to date,
 //! said; a texture read so is not), uses a draw repeats in one list with the
@@ -577,6 +591,10 @@ pub(crate) enum Event {
     ObjectGone,
     /// A view a command reads or writes through (`draw.rs` `readable`).
     View,
+    /// A title barrier entry as the host records it (`crate::barriers`
+    /// `title_groups`): of a candidate's host copy, or a global one in a
+    /// list that just drew a 960x536 2D texture ([`barriers`]).
+    Barrier,
 }
 
 /// An entry kept from the start.
@@ -764,7 +782,7 @@ thread_local! {
     static NOW: Cell<u64> = const { Cell::new(0) };
     /// Views and uses of the commands recorded on this thread, held until
     /// one writes a 960x536 2D texture ([`feed`]).
-    static RECENT: RefCell<Recent> = const { RefCell::new(Recent { photo: 0, held: VecDeque::new() }) };
+    static RECENT: RefCell<Recent> = const { RefCell::new(Recent { photo: 0, photo_list: 0, held: VecDeque::new() }) };
 }
 
 /// What a recording thread holds for [`feed`].
@@ -772,6 +790,9 @@ struct Recent {
     /// The last command that wrote a 960x536 2D texture: its views and uses
     /// go into the ring as they come.
     photo: u64,
+    /// The host list it was recorded in: that list's global barriers are
+    /// kept from then on ([`barriers`]).
+    photo_list: u64,
     /// The last [`RECENT_HELD`] views and uses, oldest first.
     held: VecDeque<Entry>,
 }
@@ -802,6 +823,7 @@ fn feed_step(r: &mut Recent, e: &Entry, photo_write: bool) -> Vec<Entry> {
     }
     if photo_write {
         r.photo = e.serial;
+        r.photo_list = e.list;
         let (mine, rest): (VecDeque<Entry>, VecDeque<Entry>) =
             std::mem::take(&mut r.held).into_iter().partition(|h| h.list == e.list);
         r.held = rest;
@@ -1001,6 +1023,7 @@ fn entry_words_of(e: &Entry, (start, end, pitch): (u64, u64, u64), why: &str, wh
         ),
         Event::ObjectGone => "title texture object released".to_owned(),
         Event::View => format!("{} ({})", e.kind, if e.write { "unordered, WRITES" } else { "read" }),
+        Event::Barrier => e.kind.to_owned(),
     };
     let place = match rows_of(start, end, pitch, e.from, e.to) {
         Some((a, b, first, last)) => format!(
@@ -1111,6 +1134,40 @@ fn earlier(
         tracing::info!("photo watch: photo {nth} earlier: {line}");
     }
     draw_sources(nth, since, (start, end, pitch), object, host)
+}
+
+/// Frames back whose writes of members over a source are said.
+pub(crate) const OVER_FRAMES: u64 = 4;
+/// Lines said of them per source.
+pub(crate) const OVER_LINES: usize = 120;
+
+/// The current frame (the trace's).
+fn frame_now() -> u64 {
+    crate::frame::current()
+}
+
+/// For a source over `[from, to)` (title object `object`, host copy `host`)
+/// with the members `members` over it on the host (title ranges): the range
+/// an entry touches if it is said among their writes: a write over a
+/// member's title memory, or any use of the source itself.
+pub(crate) fn over_member(
+    e: &Entry,
+    members: &[(usize, usize)],
+    (from, to): (u64, u64),
+    object: usize,
+    host: usize,
+) -> Option<(u64, u64)> {
+    let ours = (host != 0 && e.host == host) || (object != 0 && e.object == object);
+    if ours && matches!(e.event, Event::Use | Event::Barrier) {
+        return Some((from, to));
+    }
+    if !e.write || e.from >= e.to {
+        return None;
+    }
+    members
+        .iter()
+        .map(|&(a, b)| (a as u64, b as u64))
+        .find(|&(a, b)| e.from < b && a < e.to)
 }
 
 /// A texture or placed view a photo's draw read: what it is, its title
@@ -1274,6 +1331,46 @@ fn draw_sources(
         );
         for line in lines {
             tracing::info!("photo watch: photo {nth} source {k} earlier: {line}");
+        }
+        // The members over it on the host (the alias pool's layout): their
+        // writes of the last [`OVER_FRAMES`] frames, with the source's own
+        // uses, by seq, so a member written between the source's write and
+        // its read shows (VIllow 25/12/2026).
+        let members = crate::poolheap::over(f.from as usize);
+        if !members.is_empty() {
+            let lines: Vec<String> = {
+                let g = early();
+                let Some(early) = g.as_ref() else {
+                    break;
+                };
+                let recent = frame_now().saturating_sub(OVER_FRAMES);
+                let mut picked: Vec<(&Entry, String)> = early
+                    .marks
+                    .iter()
+                    .chain(early.writes.iter())
+                    .chain(early.feeds.iter())
+                    .filter(|e| e.frame >= recent)
+                    .filter_map(|e| {
+                        over_member(e, &members, (f.from, f.to), f.object, f.host).map(|(a, b)| {
+                            let whose = if (a, b) == (f.from, f.to) { "the source" } else { "a member over it" };
+                            (e, entry_words_of(e, (a, b, 0), "on the host over the source", whose))
+                        })
+                    })
+                    .collect();
+                picked.sort_by_key(|(e, _)| e.seq);
+                picked.dedup_by_key(|(e, _)| e.seq);
+                let from = picked.len().saturating_sub(OVER_LINES);
+                picked.drain(from..).map(|(_, w)| w).collect()
+            };
+            tracing::info!(
+                "photo watch: photo {nth} source {k}: {} member(s) over it on the host; their writes and the source's \
+                 uses of the last {OVER_FRAMES} frames, {} said, oldest first",
+                members.len(),
+                lines.len()
+            );
+            for line in lines {
+                tracing::info!("photo watch: photo {nth} source {k} over: {line}");
+            }
         }
         let len = (f.to - f.from).min(SOURCE_BYTES);
         dumps.push(SourceDump {
@@ -1567,6 +1664,90 @@ fn view_cold(
     feed(&e, false);
 }
 
+/// A title barrier's texture entry as the host records it
+/// (`crate::barriers` `title_groups`): the host copy it names and its
+/// layouts, syncs and accesses before and after, its flags (1: discard).
+pub(crate) struct BarrierSeen<'a> {
+    pub(crate) copy: &'a Arc<crate::resource::HostTexture>,
+    pub(crate) layout: [u32; 2],
+    pub(crate) sync: [u32; 2],
+    pub(crate) access: [u32; 2],
+    pub(crate) flags: u32,
+}
+
+/// A title `Barrier` call on `list` as the host records it: its global
+/// entries `globals` (sync, access) and texture entries `textures`. Kept
+/// (VIllow 25/12/2026, for the copy of a photo's level into its block,
+/// `crate::itemcopy`): each texture entry of a 960x536 2D host texture or
+/// of an earlier photo's or source's host copy, and every entry of a call
+/// in the list of the last command on this thread that drew a 960x536 2D
+/// texture. Said at the copy into the block ([`block_copy`]).
+#[inline]
+pub(crate) fn barriers(list: &HostList, globals: &[([u32; 2], [u32; 2])], textures: &[BarrierSeen<'_>]) {
+    if from_start() {
+        barriers_cold(list, globals, textures);
+    }
+}
+
+/// A barrier entry's words: layouts, syncs, accesses and the discard flag.
+pub(crate) fn barrier_words(layout: Option<[u32; 2]>, sync: [u32; 2], access: [u32; 2], flags: u32) -> String {
+    let layouts = layout.map_or(String::new(), |[a, b]| {
+        format!("layout {} -> {}, ", crate::itemcopy::layout_name(a), crate::itemcopy::layout_name(b))
+    });
+    format!(
+        "{layouts}sync {:#x} -> {:#x}, access {:#x} -> {:#x}{}",
+        sync[0],
+        sync[1],
+        access[0],
+        access[1],
+        if flags & 1 != 0 { ", DISCARD" } else { "" }
+    )
+}
+
+#[cold]
+fn barriers_cold(list: &HostList, globals: &[([u32; 2], [u32; 2])], textures: &[BarrierSeen<'_>]) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    let id = list.id();
+    let photo_list = id != 0 && RECENT.with_borrow(|r| r.photo_list) == id;
+    let (past, sources) = (PastNow::load(), PastNow::sources());
+    for t in textures {
+        let host = Arc::as_ptr(t.copy) as usize;
+        // SAFETY: a plain query on a live texture.
+        let d = unsafe { t.copy.texture.GetDesc() };
+        let why = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width == PHOTO_WIDTH && d.Height == PHOTO_HEIGHT {
+            Some(Why::Shape)
+        } else if past.knows(0, host) {
+            Some(Why::Host)
+        } else if sources.knows(0, host) {
+            Some(Why::Source)
+        } else {
+            None
+        };
+        if why.is_none() && !photo_list {
+            continue;
+        }
+        let mut e = new_entry(Some(list), Event::Barrier, "texture barrier", false, 0, 0, None);
+        e.host = host;
+        e.why = why;
+        e.note = Some(Arc::from(format!(
+            "{} of {}x{} format {} flags {:#x}",
+            barrier_words(Some(t.layout), t.sync, t.access, t.flags),
+            d.Width,
+            d.Height,
+            d.Format.0,
+            d.Flags.0
+        )));
+        put(e, Ring::Marks);
+    }
+    if photo_list {
+        for &(sync, access) in globals {
+            let mut e = new_entry(Some(list), Event::Barrier, "global barrier", false, 0, 0, None);
+            e.note = Some(Arc::from(barrier_words(None, sync, access, 0)));
+            put(e, Ring::Marks);
+        }
+    }
+}
+
 /// A texture object's console memory, `[from, to)`, and description.
 fn object_range(resource: usize) -> Option<(u64, u64, ResourceDesc)> {
     crate::resource::texture_memory(resource as This).map(|(at, desc)| {
@@ -1781,36 +1962,95 @@ pub(crate) fn item(
 }
 
 /// The copy of texture subresource `subresource` into the item's block
-/// `block` was recorded in title list `list` (`crate::copyback::buffers::item_copy`).
+/// `block` was recorded in title list `list` (`crate::copyback::buffers::item_copy`);
+/// `before`: where the texture stood and whether `LARP_ITEM_COPY_BARRIER`
+/// put a barrier ahead of it (`crate::itemcopy`).
 #[inline]
-pub(crate) fn block_copy(list: usize, block: usize, subresource: u32) {
+pub(crate) fn block_copy(list: usize, block: usize, subresource: u32, before: &crate::itemcopy::Before) {
     if armed() {
-        block_copy_cold(list, block, subresource);
+        block_copy_cold(list, block, subresource, before);
     }
 }
 
+/// The most entries said at a copy into a block ([`block_copy`]).
+pub(crate) const AT_COPY_LINES: usize = 48;
+
+/// Whether an entry kept from the start is said at the copy into a block in
+/// host list `list` of host copy `host` at frame `frame`: from this frame or
+/// the one before, the host copy's uses and barriers, and the list's global
+/// barriers.
+pub(crate) fn at_copy(e: &Entry, list: u64, host: usize, frame: u64) -> bool {
+    e.frame + 1 >= frame
+        && ((host != 0 && e.host == host && matches!(e.event, Event::Use | Event::Barrier | Event::HostMade { .. }))
+            || (e.event == Event::Barrier && e.host == 0 && list != 0 && e.list == list))
+}
+
 #[cold]
-fn block_copy_cold(list: usize, block: usize, subresource: u32) {
+fn block_copy_cold(list: usize, block: usize, subresource: u32, before: &crate::itemcopy::Before) {
     let id = crate::list::host_list_id(list as This);
     let frame = crate::frame::current();
-    let mut s = state();
-    let seq = SEQ.fetch_add(1, Relaxed) + 1;
-    let State { watched, events, .. } = &mut *s;
-    for w in watched.iter_mut() {
-        let nth = w.nth;
-        if let Some(b) = w.block.as_mut().filter(|b| b.data == block) {
-            note_list(&mut b.lists, id, frame);
-            if !events.take() {
-                continue;
+    let mut said: Vec<(u32, (u64, u64, u64))> = Vec::new();
+    {
+        let mut s = state();
+        let seq = SEQ.fetch_add(1, Relaxed) + 1;
+        let State { watched, events, .. } = &mut *s;
+        for w in watched.iter_mut() {
+            let nth = w.nth;
+            let (start, end, pitch) = (w.start, w.end, w.pitch);
+            if let Some(b) = w.block.as_mut().filter(|b| b.data == block) {
+                note_list(&mut b.lists, id, frame);
+                if !events.take() {
+                    continue;
+                }
+                tracing::info!(
+                    "photo watch: photo {nth} f{frame} seq {seq} list {id}: the copy of the photo's host texture \
+                     (subresource {subresource}) into the item's block {block:#x} recorded, rows 0..{} of {} bytes at {} \
+                     (it lands when the list has run; the title's CPU reads the block)",
+                    b.rows.saturating_sub(1),
+                    b.row,
+                    b.pitch
+                );
+                said.push((nth, (start, end, pitch)));
             }
-            tracing::info!(
-                "photo watch: photo {nth} f{frame} seq {seq} list {id}: the copy of the photo's host texture \
-                 (subresource {subresource}) into the item's block {block:#x} recorded, rows 0..{} of {} bytes at {} \
-                 (it lands when the list has run; the title's CPU reads the block)",
-                b.rows.saturating_sub(1),
-                b.row,
-                b.pitch
-            );
+        }
+    }
+    if said.is_empty() {
+        return;
+    }
+    let layout = match before.layout {
+        Some((l, true)) => format!("{} (this list's own barrier said it)", crate::itemcopy::layout_name(l)),
+        Some((l, false)) => format!("{} (as the lists submitted so far left it)", crate::itemcopy::layout_name(l)),
+        None => "not known (more than one subresource)".to_owned(),
+    };
+    let holds = before.layout.map_or("?", |(l, _)| if crate::itemcopy::holds_copy_read(l) { "yes" } else { "NO" });
+    let lines: Vec<String> = {
+        let g = early();
+        let Some(early) = g.as_ref() else { return };
+        let mut picked: Vec<&Entry> =
+            early.marks.iter().chain(early.feeds.iter()).filter(|e| at_copy(e, id, before.host, frame)).collect();
+        picked.sort_by_key(|e| e.seq);
+        picked.dedup_by_key(|e| e.seq);
+        let from = picked.len().saturating_sub(AT_COPY_LINES);
+        let (start, end, pitch) = said[0].1;
+        picked[from..].iter().map(|e| entry_words(e, start, end, pitch, "at the copy into the block")).collect()
+    };
+    for (nth, _) in &said {
+        tracing::info!(
+            "photo watch: photo {nth} f{frame} list {id}: at the copy the photo's host texture (host copy {:#x}) is in \
+             layout {layout}, which holds a copy's read: {holds}; LARP_ITEM_COPY_BARRIER: {}; the last {} uses and \
+             barriers of it and the global barriers of its list from f{} follow, oldest first (no barrier between its \
+             draw and the copy: the copy may read the draw's compressed blocks)",
+            before.host,
+            if before.barrier {
+                "a global barrier (all work before, any access) recorded just before the copy"
+            } else {
+                "off, nothing added"
+            },
+            lines.len(),
+            frame.saturating_sub(1)
+        );
+        for line in &lines {
+            tracing::info!("photo watch: photo {nth} at its copy: {line}");
         }
     }
 }
@@ -2427,7 +2667,7 @@ mod tests {
 
     #[test]
     fn a_command_that_writes_the_photo_s_size_takes_its_list_s_held_views_and_uses_with_it() {
-        let mut r = Recent { photo: 0, held: VecDeque::new() };
+        let mut r = Recent { photo: 0, photo_list: 0, held: VecDeque::new() };
         let entry = |serial: u64, list: u64, kind: &'static str| Entry {
             serial,
             ..Entry::bare(1, list, Event::View, kind, false, 0x1000, 0x2000)
@@ -2441,6 +2681,8 @@ mod tests {
         let out = feed_step(&mut r, &entry(2, 7, "write"), true);
         assert_eq!(out.iter().map(|e| e.kind).collect::<Vec<_>>(), vec!["a", "c", "write"]);
         assert_eq!(r.held.iter().map(|e| e.kind).collect::<Vec<_>>(), vec!["b"]);
+        // Its list's global barriers are kept from now on.
+        assert_eq!(r.photo_list, 7);
         // The command's further views go at once; another command is held.
         assert_eq!(feed_step(&mut r, &entry(2, 7, "d"), false).len(), 1);
         assert!(feed_step(&mut r, &entry(3, 7, "e"), false).is_empty());
@@ -2449,6 +2691,48 @@ mod tests {
             feed_step(&mut r, &entry(4, 9, "f"), false);
         }
         assert_eq!(r.held.len(), RECENT_HELD);
+    }
+
+    #[test]
+    fn barriers_are_said_in_words() {
+        assert_eq!(
+            barrier_words(Some([u32::MAX, 2]), [0, 0x40], [0x8000_0000, 0x4], 1),
+            "layout UNDEFINED -> RENDER_TARGET, sync 0x0 -> 0x40, access 0x80000000 -> 0x4, DISCARD"
+        );
+        assert_eq!(barrier_words(None, [1, 1], [0, 0], 0), "sync 0x1 -> 0x1, access 0x0 -> 0x0");
+    }
+
+    #[test]
+    fn at_the_copy_the_photo_s_uses_and_barriers_and_its_list_s_global_barriers_are_said() {
+        let mut uses = Entry::bare(10, 7, Event::Use, "render target", true, 0, 0);
+        uses.host = 0x5000;
+        assert!(at_copy(&uses, 7, 0x5000, 10));
+        assert!(at_copy(&uses, 7, 0x5000, 11), "the frame before");
+        assert!(!at_copy(&uses, 7, 0x5000, 12), "older");
+        assert!(!at_copy(&uses, 7, 0x6000, 10), "another host copy");
+        let mut tb = Entry::bare(10, 9, Event::Barrier, "texture barrier", false, 0, 0);
+        tb.host = 0x5000;
+        assert!(at_copy(&tb, 7, 0x5000, 10), "the photo's barrier in any list");
+        let global = Entry::bare(10, 7, Event::Barrier, "global barrier", false, 0, 0);
+        assert!(at_copy(&global, 7, 0x5000, 10));
+        assert!(!at_copy(&global, 8, 0x5000, 10), "another list's");
+        let view = Entry::bare(10, 7, Event::View, "shader resource view", false, 0, 0);
+        assert!(!at_copy(&view, 7, 0x5000, 10));
+    }
+
+    #[test]
+    fn over_a_source_members_writes_and_the_source_s_uses_are_said() {
+        let members = [(0x1000usize, 0x2000usize), (0x5000, 0x6000)];
+        let source = (0x10_0000u64, 0x18_0000u64);
+        let write = |from, to| Entry::bare(1, 1, Event::Write, "unordered access", true, from, to);
+        assert_eq!(over_member(&write(0x1800, 0x1900), &members, source, 0xa, 0xb), Some((0x1000, 0x2000)));
+        assert_eq!(over_member(&write(0x5fff, 0x7000), &members, source, 0xa, 0xb), Some((0x5000, 0x6000)));
+        assert_eq!(over_member(&write(0x3000, 0x4000), &members, source, 0xa, 0xb), None);
+        let read = Entry::bare(1, 1, Event::Use, "shader read", false, 0x1000, 0x2000);
+        assert_eq!(over_member(&read, &members, source, 0xa, 0xb), None, "a read of a member is not said");
+        let mut own = Entry::bare(1, 1, Event::Use, "shader read", false, 0, 0);
+        own.host = 0xb;
+        assert_eq!(over_member(&own, &members, source, 0xa, 0xb), Some(source));
     }
 
     #[test]

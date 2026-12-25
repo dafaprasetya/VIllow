@@ -2393,24 +2393,41 @@ fn read_back(
 /// (`gctx_copy_from_texture_memory_q`, `crate::copyback::buffers`
 /// `item_copy`): subresource `subresource` of title texture `resource` into
 /// the item's block `buffer` at `footprint`, recorded in title list `this`
-/// where it stands, as a read back of [`copy_texture_region`]'s.
-/// False if there is no list or host copy.
+/// where it stands, as a read back of [`copy_texture_region`]'s, behind a
+/// global barrier with `LARP_ITEM_COPY_BARRIER=1` (`crate::itemcopy`).
+/// What stood before it, for the trace; `None` if there is no list or host
+/// copy.
 pub(crate) fn copy_into_block(
     this: This,
     resource: This,
     subresource: u32,
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-) -> bool {
+) -> Option<crate::itemcopy::Before> {
     use windows::Win32::Graphics::Direct3D12::*;
     let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
-        return false;
+        return None;
     };
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
     }
     uses(list, resource, COPY_SOURCE);
+    // Where the texture stands for the trace, and `LARP_ITEM_COPY_BARRIER`'s
+    // barrier: the copy ordered after every write before it, the draw that
+    // wrote the texture's compressed blocks included (`crate::itemcopy`).
+    let mut before = crate::itemcopy::Before { host: 0, layout: None, barrier: false };
+    if let Some((copy, _)) = crate::resource::host_side(resource) {
+        before.host = std::sync::Arc::as_ptr(&copy) as usize;
+        if crate::photowatch::armed() {
+            before.layout = list.layout_now(&copy).map(|layout| (layout, list.states(&copy)));
+        }
+    }
+    if let Some(g) = crate::itemcopy::barrier_for(crate::itemcopy::asked()) {
+        crate::barriers::record_global(&list.list7, g);
+        list.noted_barrier();
+        before.barrier = true;
+    }
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     // SAFETY: an open list; a live texture and our buffer, which the list
@@ -2429,7 +2446,7 @@ pub(crate) fn copy_into_block(
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     list.keep(buffer);
-    true
+    Some(before)
 }
 
 #[allow(clippy::too_many_arguments)] // the method's own arguments

@@ -17,6 +17,8 @@ rem   A  LARP_ALIAS_STRICT=1: anggota alias pool hanya ditumpuk di host bila ber
 rem      halaman 64 KiB) di konsol; makan VRAM lebih, uji A/B foto HP
 rem   N  LARP_ALIAS_SHARE=0: alias pool tidak berbagi memori sama sekali (VRAM +~1 GB), uji pembuktian foto HP
 rem   U  LARP_UPLOAD_SINGLEFLIGHT=1: miss upload arena digabung (larpcity e9f4282), A/B FPS/hitch
+rem   R  LARP_ITEM_COPY_BARRIER=1: barrier global sebelum foto HP disalin ke buffer yang dibaca CPU,
+rem      perbaikan foto rusak sepertiga atas (blok DCC terkompresi terbaca mentah; terbukti di probe kartu)
 rem Catatan: setelan yang berbeda dari run sebelumnya membuat larp menyusun ulang daftar pipeline
 rem (loading lebih lama sekali, shader tidak dikompilasi ulang).
 
@@ -81,12 +83,18 @@ if /i "%~1"=="U" (
   shift
   goto next
 )
-echo Huruf tidak dikenal: %~1. Pakai F, S, P, I, B, T, A, N dan/atau U. 1>&2
+if /i "%~1"=="R" (
+  set "LARP_ITEM_COPY_BARRIER=1"
+  set "MODES=%MODES% R"
+  shift
+  goto next
+)
+echo Huruf tidak dikenal: %~1. Pakai F, S, P, I, B, T, A, N, U dan/atau R. 1>&2
 exit /b 2
 
 :run
 if not defined MODES (
-  echo Pakai: play-uji.bat F S P I B T A N U  ^(satu atau lebih huruf^) 1>&2
+  echo Pakai: play-uji.bat F S P I B T A N U R  ^(satu atau lebih huruf^) 1>&2
   exit /b 2
 )
 title VIllow uji:%MODES%

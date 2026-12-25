@@ -13413,6 +13413,14 @@ impl HostList {
         Some(layout)
     }
 
+    /// Whether a barrier entry of this list's own names `copy` (then
+    /// [`HostList::layout_now`] is what this list's barriers left it in,
+    /// not what the lists submitted so far did): for the trace of a copy
+    /// into a readback item's block (`crate::itemcopy`).
+    pub(crate) fn states(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(held, _, _)| std::sync::Arc::ptr_eq(held, copy))
+    }
+
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
     /// is about to be used in this list in a way that needs legacy state
     /// `wanted`: moved there from the state the list has it in, its resting

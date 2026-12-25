@@ -10,6 +10,49 @@ Why this base (20/12/2026, same save and route, frame generation 2x): in the den
 Larp-Navi v16.7 ran 15.8 fps against 12.4 for VIllow on LumeGX 1.0.9-beta1, rendering 1080p natively (FSR Native AA)
 with the card about 94% busy, while LumeGX at 1280x720 left the card about 63% busy and the processor bound.
 
+## 25/12/2026: phone photo: the broken band is the photo texture's own compressed blocks read raw (proven); fix switch
+**Proven on the player's card** (RX 5700 XT, its driver, without the game: `cargo test -p larp-gpu --lib
+itemcopy::probe -- --ignored --nocapture`, `crates/larp-gpu/src/itemcopy/probe.rs`):
+- The photo's host texture (960x536 R8G8B8A8, render target, no unordered access, committed) is compressed by the
+  driver (DCC): it takes 0x290000 bytes, 0x280000 with `ALLOW_SIMULTANEOUS_ACCESS` (no compression), the difference
+  being its metadata. The same holds for the thumbnail (536x536) and for render targets without unordered access
+  (1920x1080 R10G10B10A2, 1920x1072 B8G8R8A8). The photo draw's source (1920x1080 R10G10B10A2 with unordered access)
+  and the alias pool member over it (1920x1072 B5G5R5A1, unordered access) have no metadata: they are not
+  compressed.
+- What a compressed target of the photo's shape leaves in its memory, read as plain texels, is the saved photos'
+  broken band exactly: in each 8x8 cell (one 256-byte block) data in the left four columns only, fewer rows of it
+  the better the block packs, the right half zero (probe: 3136 of 3360 cells; the player's dump: each right-half texel non-zero
+  in at most 89 of 2760 cells, same falloff by row). The 8x8 cells are the photo's own blocks (they line up with the
+  photo's 256-byte blocks over all 960 columns and 220 rows, which a resampled 1920x1080 source could not do), and
+  the band ends where the photo's host memory passes 1 MiB.
+- A copy into a buffer reads those raw bytes when nothing orders it after the draw: with no barrier between the
+  two, or a texture barrier whose sync before is none, 3264 of 3360 cells came out that way. With a barrier that
+  waits for the draw (a texture barrier from any layout, or a global barrier of all work) every pixel was right, in
+  every layout tried (RENDER_TARGET, COMMON, GENERIC_READ, the direct queue's, made in COMMON, recycled memory,
+  from UNDEFINED with or without discard). The photo's draw and the title's copy into the block are recorded one
+  after the other in one list; on the console the photo is a linear texture, never compressed.
+- Not the alias pool: the photo texture is not in it, `LARP_ALIAS_SHARE=0` gives every member memory of its own
+  (`poolheap::place` returns none) and that session's photo was broken the same way.
+
+**Not yet seen** (hypothesis): which barrier, if any, the title's stream has between the photo's draw and its copy
+on the host. `LARP_PHOTO_TRACE=1` now says it (below).
+
+**Fix switch, off by default until the player's test:** `LARP_ITEM_COPY_BARRIER=1` (`play-uji.bat R`): a global
+barrier (all work before, all after, any access) recorded just before each copy of a readback item's level into its
+block (`crate::itemcopy`, `list::copy_into_block`). It names no texture or layout, so it cannot disagree with the
+title's barriers; one barrier per photo or thumbnail. Runtime only.
+
+**Diagnostics** (`LARP_PHOTO_TRACE=1`, nothing else changes): each title barrier entry of a 960x536 2D host texture or
+of a photo's or source's host copy, and every global entry in the list that just drew one, as the host records it;
+at the copy into the block the photo's host layout there and those barriers and uses (`photo N at its copy: ...`);
+per source, the writes of the alias pool members over it on the host of the last 4 frames by seq (`photo N source K
+over: ...`).
+
+Not done, on the evidence: `ALLOW_SIMULTANEOUS_ACCESS` for alias pool members (the source and the member over it
+are not compressed, and a simultaneous-access texture must be made in COMMON and takes no layout change: the probe's
+list was refused at Close, so every title barrier on it would need rewriting); following the source's writers
+further (the damage is born in the photo texture, not in what it reads).
+
 ## 25/12/2026: phone photo: the draw that writes it only copies a texture; what it reads holds the damage
 What the player's trace showed (`LARP_PHOTO_TRACE=1`, 4 of 4 photos): the photo's texture (960x536 RGBA8, a host
 copy of its own, not in the alias pool) is written by one draw only, of pixel program `618a9eb51df0501d` (vertex

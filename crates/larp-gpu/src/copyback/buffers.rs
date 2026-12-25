@@ -689,9 +689,11 @@ pub fn item_copy(list: usize, block: usize) -> bool {
     let Some((buffer, resource, subresource, footprint, rows)) = found else {
         return false;
     };
-    if crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
+    if let Some(before) =
+        crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint)
+    {
         // `LARP_PHOTO_TRACE`: where the copy into a watched block stands.
-        crate::photowatch::block_copy(list, block, subresource);
+        crate::photowatch::block_copy(list, block, subresource, &before);
         add(ITEM_COPIES, 1);
         add(COPIES_BY + Case::Item as usize, 1);
         add(COPY_BYTES_BY + Case::Item as usize, u64::from(footprint.Footprint.RowPitch) * u64::from(rows));

@@ -480,6 +480,28 @@ pub(crate) fn describe(address: usize) -> Option<String> {
     Some(out)
 }
 
+/// The title memory (`[address, end)`) of the members the layout puts over
+/// the member at `address` on the host (for `LARP_PHOTO_TRACE`'s sources:
+/// their writes are said, `crate::photowatch`). Empty where [`describe`]
+/// has none.
+pub(crate) fn over(address: usize) -> Vec<(usize, usize)> {
+    let Some(range) = crate::regions::pool_range_of(address) else { return Vec::new() };
+    let placement = crate::regions::pool_placements();
+    let g = state();
+    let Some(layout) = g.as_ref().and_then(|s| s.layouts.iter().find(|l| l.range == range && l.placement == placement)) else {
+        return Vec::new();
+    };
+    let Some(p) = layout.places.get(&address) else { return Vec::new() };
+    let mut out: Vec<(usize, usize)> = layout
+        .places
+        .iter()
+        .filter(|&(&a, q)| a != address && q.heap == p.heap && q.offset < p.offset + p.size && p.offset < q.offset + q.size)
+        .map(|(&a, q)| (a, q.end))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 /// The private data under which a placed resource holds its heap ([`hold`]).
 // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
 const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
