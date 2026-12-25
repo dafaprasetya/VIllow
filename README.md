@@ -89,6 +89,13 @@ launcher's settings from `villow.env` does not cost frames: the same settings re
 - F9 panel: `VIllow` title row (pink of game logo).
 - F10 menu: `VILLOW SETTINGS` in every language.
 
+**VIllow 1.1.3 (in progress)**
+- **Prepare shaders in the background.** The launcher's *Prepare shaders* no longer starts the game: it runs
+  `larp.exe prepare-shaders <game folder>` (ported from VODKA) with no window and shows a progress bar (reading the
+  game files, translating shaders, building the pipelines earlier sessions listed). Press it again to cancel; what
+  was finished is kept. It writes exactly the caches the game reads (same keys and folders). First run on the
+  reference PC: about 9 minutes to translate every shader; later runs a few seconds. See `docs/prepare-shaders.md`.
+
 **VIllow 1.1.2 (25/12)**
 - **Phone photos fixed.** The top third of every photo taken with the in-game phone came out as a band of 8x8 blocks
   (also in Larp-Navi and LarpCity). Cause, proven on the RX 5700 XT with a driver probe: the photo is a render target
@@ -271,6 +278,13 @@ dari `villow.env` tidak mengurangi FPS: setelan yang sampai ke game sama, lewat 
 belum tercapai**: kartu 82–88% sibuk, Ryzen 5 2600 yang membatasi.
 
 ### Yang ditambahkan dan diperbaiki VIllow (per 23-12-2026)
+
+**VIllow 1.1.3 (dalam pengerjaan)**
+- **Siapkan shader di latar belakang.** Tombol *Siapkan shader* di launcher tidak lagi menjalankan game: ia memanggil
+  `larp.exe prepare-shaders <folder game>` (port dari VODKA) tanpa jendela dan menampilkan progress bar (membaca file
+  game, menerjemahkan shader, menyiapkan pipeline dari sesi sebelumnya). Tekan lagi untuk membatalkan; yang sudah
+  selesai tetap tersimpan. Yang ditulis persis cache yang dibaca game (kunci dan folder sama). Run pertama di PC acuan:
+  sekitar 9 menit untuk menerjemahkan semua shader; berikutnya beberapa detik. Lihat `docs/prepare-shaders.md`.
 
 **VIllow 1.1.2 (25-12)**
 - **Foto HP sudah benar.** Sepertiga atas setiap foto dari HP dalam game dulu berupa pita kotak-kotak 8x8 (juga di
