@@ -89,7 +89,7 @@ launcher's settings from `villow.env` does not cost frames: the same settings re
 - F9 panel: `VIllow` title row (pink of game logo).
 - F10 menu: `VILLOW SETTINGS` in every language.
 
-**VIllow 1.1.3 (in progress)**
+**VIllow 1.1.3 (25/12)**
 - **Prepare shaders in the background.** The launcher's *Prepare shaders* no longer starts the game: it runs
   `larp.exe prepare-shaders <game folder>` (ported from VODKA) with no window and shows a progress bar (reading the
   game files, translating shaders, building the pipelines earlier sessions listed). Press it again to cancel; what
@@ -279,7 +279,7 @@ belum tercapai**: kartu 82–88% sibuk, Ryzen 5 2600 yang membatasi.
 
 ### Yang ditambahkan dan diperbaiki VIllow (per 23-12-2026)
 
-**VIllow 1.1.3 (dalam pengerjaan)**
+**VIllow 1.1.3 (25-12)**
 - **Siapkan shader di latar belakang.** Tombol *Siapkan shader* di launcher tidak lagi menjalankan game: ia memanggil
   `larp.exe prepare-shaders <folder game>` (port dari VODKA) tanpa jendela dan menampilkan progress bar (membaca file
   game, menerjemahkan shader, menyiapkan pipeline dari sesi sebelumnya). Tekan lagi untuk membatalkan; yang sudah

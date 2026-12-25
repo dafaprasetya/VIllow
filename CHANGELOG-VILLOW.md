@@ -10,7 +10,7 @@ Why this base (20/12/2026, same save and route, frame generation 2x): in the den
 Larp-Navi v16.7 ran 15.8 fps against 12.4 for VIllow on LumeGX 1.0.9-beta1, rendering 1080p natively (FSR Native AA)
 with the card about 94% busy, while LumeGX at 1280x720 left the card about 63% busy and the processor bound.
 
-## VIllow 1.1.3 (in progress): offline shader preparation
+## 25/12/2026: VIllow 1.1.3 — offline shader preparation (tested by the player)
 - New command **`larp prepare-shaders [PATH ...] [--prepare-mode fast|full] [--console series-s|series-x] [--jobs N]
   [--rescan]`** (from VODKA, skuza-oss/VODKA `prepare-shaders`, GPL-3.0-or-later): fills the shader cache and, in
   `full` mode (default), the compiled pipelines of everything earlier starts listed, **without starting the game or
