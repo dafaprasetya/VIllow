@@ -17,8 +17,8 @@ rem   A  LARP_ALIAS_STRICT=1: anggota alias pool hanya ditumpuk di host bila ber
 rem      halaman 64 KiB) di konsol; makan VRAM lebih, uji A/B foto HP
 rem   N  LARP_ALIAS_SHARE=0: alias pool tidak berbagi memori sama sekali (VRAM +~1 GB), uji pembuktian foto HP
 rem   U  LARP_UPLOAD_SINGLEFLIGHT=1: miss upload arena digabung (larpcity e9f4282), A/B FPS/hitch
-rem   R  LARP_ITEM_COPY_BARRIER=1: barrier global sebelum foto HP disalin ke buffer yang dibaca CPU,
-rem      perbaikan foto rusak sepertiga atas (blok DCC terkompresi terbaca mentah; terbukti di probe kartu)
+rem   R  LARP_ITEM_COPY_BARRIER=0: TANPA barrier sebelum foto HP disalin (perbaikan foto HP default nyala sejak
+rem      25-12), hanya untuk membandingkan: foto baru akan rusak sepertiga atas lagi
 rem Catatan: setelan yang berbeda dari run sebelumnya membuat larp menyusun ulang daftar pipeline
 rem (loading lebih lama sekali, shader tidak dikompilasi ulang).
 
@@ -84,7 +84,7 @@ if /i "%~1"=="U" (
   goto next
 )
 if /i "%~1"=="R" (
-  set "LARP_ITEM_COPY_BARRIER=1"
+  set "LARP_ITEM_COPY_BARRIER=0"
   set "MODES=%MODES% R"
   shift
   goto next

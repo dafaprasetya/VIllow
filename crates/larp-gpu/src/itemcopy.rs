@@ -25,8 +25,8 @@
 //! (`LARP_PHOTO_TRACE` now says each barrier of the photo's host texture and
 //! the global ones of its list, and the layout at the copy).
 //!
-//! **The switch** `LARP_ITEM_COPY_BARRIER=1` (off by default until the
-//! player's test): a global barrier (all work before, all after, any access:
+//! **The switch** `LARP_ITEM_COPY_BARRIER` (on by default since 25/12/2026:
+//! the player's photos came out clean with it; `0` turns it off): a global barrier (all work before, all after, any access:
 //! [`crate::barriers::FULL`]) recorded just before each such copy. It names
 //! no texture and no layout, so it cannot disagree with the layouts the
 //! title's barriers leave. One barrier per item: a photo, a thumbnail.
@@ -50,14 +50,14 @@ pub(crate) struct Before {
     pub(crate) barrier: bool,
 }
 
-/// Whether a default-off switch's value turns it on: `1` or `on`, trimmed
-/// (a `.cmd`'s `set X=1 ` keeps the space).
+/// Whether the default-on switch stays on: anything but `0`, `off`,
+/// `false` or `no`, trimmed (a `.cmd`'s `set X=0 ` keeps the space).
 fn switch_on(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
+    value.map(str::trim).is_none_or(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// `LARP_ITEM_COPY_BARRIER=1`: a global barrier before each copy into a
-/// readback item's block (module comment). Read once, said once when on.
+/// `LARP_ITEM_COPY_BARRIER` (default on): a global barrier before each copy
+/// into a readback item's block (module comment). Read once, said once.
 pub(crate) fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -66,8 +66,10 @@ pub(crate) fn asked() -> bool {
             tracing::info!(
                 "readback items: a global barrier (all work before, any access) stands before each copy of an item's \
                  level into its block, so the copy reads the texture the draw finished, not its compressed blocks \
-                 (LARP_ITEM_COPY_BARRIER=1)"
+                 (LARP_ITEM_COPY_BARRIER=0 turns it off)"
             );
+        } else {
+            tracing::info!("readback items: no barrier before the copies into their blocks (LARP_ITEM_COPY_BARRIER=0)");
         }
         on
     })
@@ -122,14 +124,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_off_unless_one_or_on() {
-        assert!(!switch_on(None));
-        assert!(!switch_on(Some("0")));
-        assert!(!switch_on(Some("")));
-        assert!(!switch_on(Some("off")));
+    fn the_switch_is_on_unless_zero_or_off() {
+        assert!(switch_on(None));
         assert!(switch_on(Some("1")));
-        assert!(switch_on(Some(" 1 ")));
+        assert!(switch_on(Some("")));
         assert!(switch_on(Some("On")));
+        assert!(!switch_on(Some("0")));
+        assert!(!switch_on(Some(" 0 ")));
+        assert!(!switch_on(Some("off")));
+        assert!(!switch_on(Some("No")));
     }
 
     #[test]

@@ -10,6 +10,13 @@ Why this base (20/12/2026, same save and route, frame generation 2x): in the den
 Larp-Navi v16.7 ran 15.8 fps against 12.4 for VIllow on LumeGX 1.0.9-beta1, rendering 1080p natively (FSR Native AA)
 with the card about 94% busy, while LumeGX at 1280x720 left the card about 63% busy and the processor bound.
 
+## 25/12/2026: VIllow 1.1.2 — phone photos fixed
+- **Confirmed in game**: with `LARP_ITEM_COPY_BARRIER` the player's new phone photos are clean (no band of 8x8
+  blocks), and the trace shows the barrier before each copy. It is now **on by default** (`0` turns it off;
+  `play-uji.bat R` now means off, for comparison). Photos saved before stay broken: the damage is in their files.
+- Also in 1.1.2: larpcity `1575da1` (directory passes without per-copy keys), opt-in `LARP_UPLOAD_SINGLEFLIGHT`
+  (part of larpcity `e9f4282`), and the `LARP_PHOTO_TRACE` diagnostics below (off unless asked).
+
 ## 25/12/2026: phone photo: the broken band is the photo texture's own compressed blocks read raw (proven); fix switch
 **Proven on the player's card** (RX 5700 XT, its driver, without the game: `cargo test -p larp-gpu --lib
 itemcopy::probe -- --ignored --nocapture`, `crates/larp-gpu/src/itemcopy/probe.rs`):

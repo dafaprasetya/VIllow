@@ -89,6 +89,16 @@ launcher's settings from `villow.env` does not cost frames: the same settings re
 - F9 panel: `VIllow` title row (pink of game logo).
 - F10 menu: `VILLOW SETTINGS` in every language.
 
+**VIllow 1.1.2 (25/12)**
+- **Phone photos fixed.** The top third of every photo taken with the in-game phone came out as a band of 8x8 blocks
+  (also in Larp-Navi and LarpCity). Cause, proven on the RX 5700 XT with a driver probe: the photo is a render target
+  the AMD driver compresses (DCC), and larp copied it for the game's JPEG encoder without waiting for the draw that
+  made it, so the copy read compressed blocks raw. A barrier before that copy fixes it (`LARP_ITEM_COPY_BARRIER`, on
+  by default, one barrier per photo). New photos are clean; photos saved before stay broken.
+- Processor: larpcity `1575da1` (directory passes without per-copy keys) on by default; opt-in
+  `LARP_UPLOAD_SINGLEFLIGHT=1` (part of larpcity `e9f4282`).
+- Diagnostics for future bugs: `LARP_PHOTO_TRACE=1` (`play-uji.bat T`) traces what the GPU does to the phone's photos.
+
 **VIllow 1.1.1 (24/12)**
 - **No broken picture after a fast camera turn** (`LARP_FG_TURN_RESET`, default 8): at ~12 fps a fast turn moves the
   whole picture by a tenth of its width or more each frame, and FSR's interpolation showed both frames see-through and
@@ -140,7 +150,7 @@ launcher's settings from `villow.env` does not cost frames: the same settings re
   `B` `LARP_FG_FAST_FADE=1` (compare with the ghost/fast motion fade; off by default);
   `T` `LARP_PHOTO_TRACE=1`, `A` `LARP_ALIAS_STRICT=1`, `N` `LARP_ALIAS_SHARE=0` (phone photo investigation);
   `U` `LARP_UPLOAD_SINGLEFLIGHT=1` (larpcity `e9f4282`, opt-in);
-  `R` `LARP_ITEM_COPY_BARRIER=1` (phone photo fix: a barrier before the photo is copied for the CPU, so the copy no longer reads the texture's compressed blocks raw; proven on the RX 5700 XT by a probe, to be confirmed in game).
+  `R` `LARP_ITEM_COPY_BARRIER=0` (turns the phone photo fix off, for comparison only; the fix is on by default since 25/12).
 
 **Results of `play-uji.bat F S P` (20/12/2026, videos `lari.mp4`, `nyetir mobil.mp4`, `galery foto.png`):**
 - `F` kept, now the default of `play.bat`: with FSR frame generation and Larp-Navi's FSR fixes the car no longer smears into a blob and the runner's limbs only ghost lightly (XeSS-FG: limbs and cars smeared, white streaks by the minimap).
@@ -204,7 +214,7 @@ More than 2x on AMD cards through MVFG (larp's own generator, up to 6x): the **L
 launcher and F10.
 
 ### Known issues
-- Phone gallery photos show their top third as coloured noise in which the picture's shapes can still be seen (also in the Larp-Navi package); not the alias pool. Under investigation.
+- Phone photos saved before 1.1.2 keep their broken top third (the damage is in the saved file); new photos are clean.
 - `barriers::tests::compute_list_accepts_sanitized_enhanced_barriers_on_host_gpu` fails on this PC with or without these changes (the list's `Close` returns `E_INVALIDARG` in the test process).
 - **First warmup session** after this build is slow (full shader recompile due to 23/12 `shaders\replace` fixes: `07c93bfb` Wave32 halves + `191ecaed` atomic flags, `f917e45` unused input interpolation).
 
@@ -261,6 +271,16 @@ dari `villow.env` tidak mengurangi FPS: setelan yang sampai ke game sama, lewat 
 belum tercapai**: kartu 82–88% sibuk, Ryzen 5 2600 yang membatasi.
 
 ### Yang ditambahkan dan diperbaiki VIllow (per 23-12-2026)
+
+**VIllow 1.1.2 (25-12)**
+- **Foto HP sudah benar.** Sepertiga atas setiap foto dari HP dalam game dulu berupa pita kotak-kotak 8x8 (juga di
+  Larp-Navi dan LarpCity). Penyebab, terbukti di RX 5700 XT lewat probe driver: foto adalah render target yang
+  dikompres driver AMD (DCC), dan larp menyalinnya untuk encoder JPEG game tanpa menunggu draw yang membuatnya, jadi
+  salinan membaca blok terkompresi mentah. Barrier sebelum salinan itu memperbaikinya (`LARP_ITEM_COPY_BARRIER`, nyala
+  default, satu barrier per foto). Foto baru bersih; foto yang sudah tersimpan tetap rusak.
+- CPU: larpcity `1575da1` (pass direktori tanpa kunci per salinan) nyala default; opsional
+  `LARP_UPLOAD_SINGLEFLIGHT=1` (sebagian larpcity `e9f4282`).
+- Diagnostik untuk bug berikutnya: `LARP_PHOTO_TRACE=1` (`play-uji.bat T`) melacak kerja GPU pada foto HP.
 
 **VIllow 1.1.1 (24-12)**
 - **Tidak ada gambar rusak setelah kamera berputar cepat** (`LARP_FG_TURN_RESET`, default 8): di ±12 fps putaran cepat
@@ -356,7 +376,7 @@ belum tercapai**: kartu 82–88% sibuk, Ryzen 5 2600 yang membatasi.
   `B` `LARP_FG_FAST_FADE=1` (bandingkan dengan fade bayangan/gerak cepat; default mati);
   `T` `LARP_PHOTO_TRACE=1`, `A` `LARP_ALIAS_STRICT=1`, `N` `LARP_ALIAS_SHARE=0` (investigasi foto HP);
   `U` `LARP_UPLOAD_SINGLEFLIGHT=1` (larpcity `e9f4282`, opsional);
-  `R` `LARP_ITEM_COPY_BARRIER=1` (perbaikan foto HP: barrier sebelum foto disalin untuk CPU, supaya salinan tidak membaca blok terkompresi tekstur secara mentah; terbukti di RX 5700 XT lewat probe, perlu dikonfirmasi di game).
+  `R` `LARP_ITEM_COPY_BARRIER=0` (mematikan perbaikan foto HP, hanya untuk membandingkan; perbaikan nyala default sejak 25-12).
 
 **Hasil `play-uji.bat F S P` (20/12/2026, video `lari.mp4`, `nyetir mobil.mp4`, `galery foto.png`):**
 - `F` kept, now default `play.bat`: dengan FSR FG + perbaikan Larp-Navi mobil tidak lagi smear jadi blob dan limb runner hanya ghost ringan (XeSS-FG: limbs/cars smeared, white streaks by minimap).
@@ -420,7 +440,7 @@ tangkapan layar. Multiplier >2x di kartu AMD lewat MVFG (generator larp sendiri,
 Scaling** (3x) di launcher dan F10.
 
 ### Masalah yang diketahui
-- Foto galeri HP menunjukkan atas 1/3 sebagai coloured noise (bentuk gambar masih terlihat) — juga di paket Larp-Navi; bukan alias pool. Dalam investigasi.
+- Foto HP yang tersimpan sebelum 1.1.2 tetap rusak di sepertiga atas (rusaknya ada di file); foto baru bersih.
 - `barriers::tests::compute_list_accepts_sanitized_enhanced_barriers_on_host_gpu` gagal di PC ini dgn/tanpa perubahan ini (list `Close` return `E_INVALIDARG` di proses test).
 - **Warmup sesi pertama** setelah build ini lama (shader recompile penuh karena perbaikan `shaders\replace` 23/12: `07c93bfb` Wave32 halves + `191ecaed` atomic flags, `f917e45` unused input interpolation).
 
