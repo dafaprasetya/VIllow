@@ -690,6 +690,20 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
     whole as u64
 }
 
+/// Hands every container stored in `dir` ([`SHADERS_FILE`]: those the
+/// title's creations in earlier runs named) to `visit`, with its full
+/// BLAKE3: the shaders an offline preparation translates first
+/// (`super::prepare_stored`). The number visited; none without the file.
+pub(crate) fn visit_stored(dir: &Path, visit: &mut dyn FnMut(blake3::Hash, &[u8])) -> io::Result<usize> {
+    let bytes = read_or_empty(&dir.join(SHADERS_FILE))?;
+    let mut count = 0;
+    visit_shaders(&bytes, |hash, container| {
+        count += 1;
+        visit(hash, container);
+    });
+    Ok(count)
+}
+
 /// The file's bytes; none for a missing file, any other error returned.
 fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
     match std::fs::read(path) {

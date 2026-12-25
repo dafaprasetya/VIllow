@@ -110,6 +110,8 @@ pub mod overlay;
 mod output_mode;
 pub mod phaseprobe;
 pub mod pipeline;
+/// Offline shader preparation (`larp prepare-shaders`; from VODKA, GPL-3.0-or-later).
+pub mod prepare;
 mod primitive;
 pub mod query;
 pub mod queue;

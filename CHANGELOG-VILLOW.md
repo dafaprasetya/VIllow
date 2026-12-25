@@ -10,6 +10,28 @@ Why this base (20/12/2026, same save and route, frame generation 2x): in the den
 Larp-Navi v16.7 ran 15.8 fps against 12.4 for VIllow on LumeGX 1.0.9-beta1, rendering 1080p natively (FSR Native AA)
 with the card about 94% busy, while LumeGX at 1280x720 left the card about 63% busy and the processor bound.
 
+## VIllow 1.1.3 (in progress): offline shader preparation
+- New command **`larp prepare-shaders [PATH ...] [--prepare-mode fast|full] [--console series-s|series-x] [--jobs N]
+  [--rescan]`** (from VODKA, skuza-oss/VODKA `prepare-shaders`, GPL-3.0-or-later): fills the shader cache and, in
+  `full` mode (default), the compiled pipelines of everything earlier starts listed, **without starting the game or
+  opening its window**, so the launcher's "Prepare shaders" can run it hidden and show only a progress bar (as VODKA's
+  launcher does) instead of starting the game with `LARP_PRELOAD=1`.
+- Same caches the game reads, by the game's own code: the host device is made as at a game start (every
+  GPU-dependent translation setting follows from it), shaders go through `shader_cache::host_shader` (same key and
+  entry as a pipeline's first translation), and the pipelines through the game's own preload path
+  (`pipeline::prepare_listed`: the `created-pipelines.bin` list, quad mask variants, blobs, warm manifest), released
+  after making as nothing draws. The settings menu's start options and the pipelines folder are read as `larp run`
+  reads them. Run it with the same `larp.exe` and environment as the game.
+- Shaders come from `created-shaders.bin` (the exact bytes the game passed in earlier starts) and from a scan of the
+  game folder (VODKA's windowed scanner, `apps/larp/src/prepare/discovery.rs`, with `sgd5::record_headers`); files
+  that held no shader are remembered by size and time (`prepare-scan-v1.txt`) and skipped next time.
+- Progress for the launcher on stdout: `prepare: phase <device|scan|translate|pipelines>`,
+  `prepare: progress <done>/<total>`, `prepare: done translated=.. cached=.. failed=.. pipelines=.. seconds=..`,
+  `prepare: error <message>` (exit code 1). Stopping it is safe (atomic writes; the next run goes on). Details in
+  `docs/prepare-shaders.md`.
+- A new install has no pipeline list yet: then only the translation is prepared, and the first start still compiles
+  the pipelines the title creates.
+
 ## 25/12/2026: VIllow 1.1.2 — phone photos fixed
 - **Confirmed in game**: with `LARP_ITEM_COPY_BARRIER` the player's new phone photos are clean (no band of 8x8
   blocks), and the trace shows the barrier before each copy. It is now **on by default** (`0` turns it off;

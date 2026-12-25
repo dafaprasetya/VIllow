@@ -845,6 +845,12 @@ pub(crate) fn queued_writes() -> u64 {
     COUNTS.queue.load(Relaxed)
 }
 
+/// Entries the writer could not write since the start (offline preparation
+/// fails on any: `super::make::prepare_listed`).
+pub(crate) fn write_failures() -> u64 {
+    COUNTS.write_failed.load(Relaxed)
+}
+
 /// The most entries given to the writer and not written yet at once, since
 /// the start.
 pub(crate) fn queue_peak() -> u64 {

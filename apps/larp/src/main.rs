@@ -19,6 +19,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod prepare;
 mod recommend;
 mod record_room;
 mod run;
@@ -135,6 +136,33 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
+    },
+    /// Fill the shader cache (and, in full mode, the pipelines' blobs) a
+    /// `larp run` of the same environment reads, without starting the title
+    /// or opening a window. Defaults to the game directory (`LARP_GAME_DIR`).
+    /// Progress for a launcher on stdout: `prepare: phase <name>`,
+    /// `prepare: progress <done>/<total>`, `prepare: done ...`,
+    /// `prepare: error <message>` (`docs/prepare-shaders.md`). From VODKA
+    /// (skuza-oss/VODKA), GPL-3.0-or-later.
+    PrepareShaders {
+        paths: Vec<PathBuf>,
+        /// The console played as (VIllow plays as Series S). The shader and
+        /// pipeline caches do not depend on it; said in the output.
+        #[arg(long, value_enum, default_value_t = Console::SeriesS)]
+        console: Console,
+        /// fast: translate every shader; full: also make every pipeline
+        /// earlier runs listed (`created-pipelines.bin`) for its blob, as a
+        /// `LARP_PRELOAD=1` run does.
+        #[arg(long, value_enum, default_value_t = prepare::PrepareMode::Full)]
+        prepare_mode: prepare::PrepareMode,
+        /// Translation threads (default: every logical core), and in full
+        /// mode the pipeline workers (default: as a run, `LARP_PRELOAD_THREADS`).
+        #[arg(long)]
+        jobs: Option<std::num::NonZeroUsize>,
+        /// Scan every file again, also those that held no shader when last
+        /// scanned with the same size and time (`prepare-scan-v1.txt`).
+        #[arg(long)]
+        rescan: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -272,6 +300,10 @@ fn main() -> Result<()> {
                 larp_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+        }
+        Command::PrepareShaders { paths, console, prepare_mode, jobs, rescan } => {
+            let jobs = jobs.map(std::num::NonZeroUsize::get);
+            prepare::run(paths, console, prepare_mode, jobs, rescan).inspect_err(prepare::report_error)
         }
         Command::Run {
             exe,
@@ -524,6 +556,37 @@ fn show_config() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn prepare_shaders_defaults_to_full_on_series_s_and_takes_its_options() {
+    let Command::PrepareShaders { paths, console, prepare_mode, jobs, rescan } =
+        Cli::try_parse_from(["larp", "prepare-shaders"]).unwrap().command
+    else {
+        panic!("not prepare-shaders");
+    };
+    assert!(paths.is_empty() && jobs.is_none() && !rescan);
+    assert!(console == Console::SeriesS);
+    assert_eq!(prepare_mode, prepare::PrepareMode::Full);
+    let Command::PrepareShaders { paths, console, prepare_mode, jobs, rescan } = Cli::try_parse_from([
+        "larp", "prepare-shaders", "D:\\game", "D:\\game\\shaders.rpf", "--console", "series-x", "--prepare-mode",
+        "fast", "--jobs", "6", "--rescan",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("not prepare-shaders");
+    };
+    assert_eq!(paths, [PathBuf::from("D:\\game"), PathBuf::from("D:\\game\\shaders.rpf")]);
+    assert!(console == Console::SeriesX);
+    assert_eq!(prepare_mode, prepare::PrepareMode::Fast);
+    assert_eq!(jobs.map(std::num::NonZeroUsize::get), Some(6));
+    assert!(rescan);
+    for bad in [&["--jobs", "0"][..], &["--prepare-mode", "balanced"], &["--console", "one"]] {
+        let args = ["larp", "prepare-shaders"].iter().chain(bad).copied();
+        assert!(Cli::try_parse_from(args).is_err(), "{bad:?}");
+    }
 }
 
 #[cfg(test)]

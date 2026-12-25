@@ -214,7 +214,9 @@ impl Pending {
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
         let always_keep = (compute && !defer_compute) || keep_graphics_pipelines();
         let guarded = keep_drawn || keep_quad || world;
-        let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
+        // Offline (`prepare_listed`) nothing ever draws: every pipeline is made
+        // only for its blob, as a run's unasked graphics pipelines are.
+        let keep_resident = !offline() && (always_keep || kept_under_commit_guard(guarded, commit_low));
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -273,9 +275,10 @@ impl Pending {
         };
         // A worker or the progress thread can pause retention while the driver builds.
         // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
-        let keep_finished = always_keep
-            || (made.is_some()
-                && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
+        let keep_finished = !offline()
+            && (always_keep
+                || (made.is_some()
+                    && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard)));
         if made.is_none() || !self.release_if_unasked(keep_finished) {
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
@@ -2485,6 +2488,12 @@ fn next(worker: usize) -> Arc<Pending> {
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) value still wins:
 /// `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
+    // `larp prepare-shaders --jobs`: that many, as `LARP_PRELOAD_THREADS` would.
+    let offline = OFFLINE_WORKERS.load(Ordering::Relaxed);
+    if offline != 0 {
+        tracing::info!(workers = offline, "host pipeline workers: started (prepare-shaders --jobs)");
+        return (offline, offline);
+    }
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let default = default_workers_for(logical, ram_gib);
@@ -3552,6 +3561,158 @@ fn flush_limit_s(value: Option<&str>) -> u64 {
 /// wait of 10 s a run of 12 workers left 5,722 of 74,632 blobs unwritten.
 fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
     waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
+}
+
+/// Set by [`prepare_listed`]: no title runs and nothing draws, so every
+/// pipeline is made only for its blob and let go ([`Pending::make`]).
+static OFFLINE: AtomicBool = AtomicBool::new(false);
+
+/// `larp prepare-shaders --jobs`: the workers' count ([`worker_count`]); 0
+/// leaves it to the run's own rule.
+static OFFLINE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+fn offline() -> bool {
+    OFFLINE.load(Ordering::Relaxed)
+}
+
+/// What [`prepare_listed`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ListedPrepared {
+    /// Records in the list of earlier runs, and those of them whose shaders
+    /// are not all stored (not made, as in a run).
+    pub listed: u64,
+    pub without_shader: u64,
+    /// Pipelines queued: the listed ones, and the quad mask variants an
+    /// earlier run's draw asked for (`LARP_QUAD_PREWARM=1`: every one that can
+    /// take the mask).
+    pub queued: u64,
+    pub variants: u64,
+    /// Of those: compiled by the driver (no blob on disk), made from their
+    /// blob, passed over for their blob on disk (described, or named by the
+    /// warm manifest: `manifest_skipped`), and not made (refused by the host,
+    /// left out, or a shader that does not translate).
+    pub compiled: u64,
+    pub loaded: u64,
+    pub on_disk: u64,
+    pub manifest_skipped: u64,
+    pub not_made: u64,
+    /// Blobs the writer had not written when it was given up on, and those
+    /// it could not write.
+    pub blobs_not_written: u64,
+    pub blob_write_failures: u64,
+}
+
+/// Offline preparation (`larp prepare-shaders --prepare-mode full`): what a
+/// `LARP_PRELOAD=1` run does at its start ([`listed`], [`progress`],
+/// [`preload_done`]), with no title: every pipeline the list of earlier runs
+/// names (and the quad mask variants they had) is queued to the workers, made
+/// for its blob on disk (`super::blobs`) by the same code as in a run, the
+/// warm manifest and the list saved, and the blob writer's queue drained. A
+/// pipeline whose blob is on disk already is passed over, so a run cut short
+/// is taken up where it stopped. `progress` is called with (made, of) about
+/// every 250 ms while the workers work, and once at the end. `workers`
+/// (`--jobs`) in place of the run's count ([`worker_count`]).
+///
+/// The host device ([`crate::host::host`]) and the pipelines' folder
+/// (`super::use_pipeline_cache`) are made and set before. An error says why
+/// nothing could be prepared: no folder, no list, blobs not kept on disk.
+pub(crate) fn prepare_listed(workers: Option<usize>, progress: &mut dyn FnMut(u64, u64)) -> Result<ListedPrepared, String> {
+    let dir = super::blobs::dir().ok_or("no pipeline cache folder is set")?;
+    if super::blobs::entries_dir().is_none() {
+        return Err(
+            "pipeline blobs are not kept on disk (LARP_PIPELINE_BLOBS=0, or no native adapter identity): nothing to prepare"
+                .to_owned(),
+        );
+    }
+    OFFLINE.store(true, Ordering::Relaxed);
+    if let Some(n) = workers {
+        OFFLINE_WORKERS.store(n.clamp(1, 32), Ordering::Relaxed);
+    }
+    // Every worker the hold has keeps working ([`leaves`]).
+    HOLD.store(true, Ordering::Relaxed);
+    // As [`listed`]: before any listed pipeline is queued.
+    super::manifest::load();
+    let with_variant = super::created::quads();
+    let finished_before = FINISHED.load(Ordering::Relaxed);
+    let before = [
+        super::blobs::MADE.load(Ordering::Relaxed),
+        super::blobs::LOADED.load(Ordering::Relaxed),
+        super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+        super::manifest::SKIPPED.load(Ordering::Relaxed),
+    ];
+    let mut out = ListedPrepared::default();
+    let mut all: Vec<Arc<Pending>> = Vec::new();
+    let read = super::created::read_listed(dir, |pending| {
+        let p = shared(pending);
+        queue(&p);
+        out.queued += 1;
+        if let Some(g) = p.graphics.as_deref()
+            && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
+        {
+            let q = shared(Pending::quad_of(&p));
+            queue(&q);
+            out.variants += 1;
+            all.push(q);
+        }
+        all.push(p.clone());
+        p
+    });
+    match read {
+        Ok(read) => {
+            out.without_shader = read.without_shader;
+            super::created::seed(read);
+        }
+        Err(e) => {
+            HOLD.store(false, Ordering::Relaxed);
+            return Err(format!("the list of earlier runs' pipelines could not be read: {e}"));
+        }
+    }
+    out.listed = out.queued + out.without_shader;
+    tracing::info!(
+        listed = out.listed,
+        queued = out.queued,
+        quad_mask_variants = out.variants,
+        without_a_stored_shader = out.without_shader,
+        "pipelines (prepare-shaders): those of the title's creations in earlier runs are queued"
+    );
+    // Every pipeline is queued by now (a key listed twice, or a pipeline
+    // `LARP_SKIP_PIPELINES` skips, is not): the phase's total, said fixed.
+    let total = WAITING.load(Ordering::Relaxed) + FINISHED.load(Ordering::Relaxed).saturating_sub(finished_before);
+    // The run's sweep appends the list and writes the manifest every 20 s
+    // (`super::blobs::save_soon`): a preparation cut short keeps what it made.
+    let mut saved = Instant::now();
+    loop {
+        let waiting = WAITING.load(Ordering::Relaxed);
+        let made = FINISHED.load(Ordering::Relaxed).saturating_sub(finished_before);
+        progress(made.min(total), total);
+        if waiting == 0 {
+            break;
+        }
+        if saved.elapsed() >= Duration::from_secs(20) {
+            super::blobs::save_created();
+            saved = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    HOLD.store(false, Ordering::Relaxed);
+    super::blobs::save_created();
+    // As [`preload_done`]: until the blob writer has none left.
+    let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
+    let began = Instant::now();
+    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let delta = |now: u64, then: u64| now.saturating_sub(then);
+    out.compiled = delta(super::blobs::MADE.load(Ordering::Relaxed), before[0]);
+    out.loaded = delta(super::blobs::LOADED.load(Ordering::Relaxed), before[1]);
+    out.on_disk = delta(super::blobs::PASSED_OVER.load(Ordering::Relaxed), before[2]);
+    out.manifest_skipped = delta(super::manifest::SKIPPED.load(Ordering::Relaxed), before[3]);
+    out.not_made = all.iter().filter(|p| matches!(p.made.get(), Some(None))).count() as u64;
+    out.blobs_not_written = super::blobs::queued_writes();
+    out.blob_write_failures = super::blobs::write_failures();
+    progress(total, total);
+    tracing::info!(?out, "pipelines (prepare-shaders): done");
+    Ok(out)
 }
 
 #[cfg(test)]

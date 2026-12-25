@@ -1219,6 +1219,25 @@ pub fn save_pipeline_cache() {
     blobs::save_created();
 }
 
+pub use make::ListedPrepared;
+
+/// Offline preparation, with no title (`larp prepare-shaders`): makes every
+/// pipeline the list of earlier runs names for its blob, as a
+/// `LARP_PRELOAD=1` run does (`make::prepare_listed`).
+pub fn prepare_listed(workers: Option<usize>, progress: &mut dyn FnMut(u64, u64)) -> Result<ListedPrepared, String> {
+    make::prepare_listed(workers, progress)
+}
+
+/// Hands every container the list of earlier runs stored (`created`, the
+/// shaders the title's creations named) to `visit` with its BLAKE3; the
+/// number visited, none without a pipelines folder or file.
+pub fn visit_stored_containers(visit: &mut dyn FnMut(blake3::Hash, &[u8])) -> std::io::Result<usize> {
+    match blobs::dir() {
+        Some(dir) => created::visit_stored(dir, visit),
+        None => Ok(0),
+    }
+}
+
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn blobs_report() {

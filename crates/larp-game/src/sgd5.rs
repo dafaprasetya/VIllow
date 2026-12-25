@@ -90,6 +90,27 @@ pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
     memchr::memmem::find_iter(file, &MARKER).filter_map(|at| record(file, at))
 }
 
+/// Offsets of the record markers and their declared lengths (the packed
+/// stream's length plus 12), measured from each marker: what a scan of a
+/// window needs to read the whole record later, whose body may continue
+/// past the end of the window. The same checks as [`records`] makes of the
+/// header. From VODKA (skuza-oss/VODKA) `crates/larp-game/src/sgd5.rs`
+/// `record_headers`, GPL-3.0-or-later.
+pub fn record_headers(file: &[u8]) -> impl Iterator<Item = (usize, usize)> {
+    memchr::memmem::find_iter(file, &MARKER).filter_map(|at| {
+        let u32_at = |o: usize| {
+            file.get(o..o + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
+        };
+        let n = u32_at(at.checked_sub(4)?)?;
+        let unpacked_size = u32_at(at + 8)?;
+        if at < 6 || u32_at(at + 4)? != n || n < 12 || unpacked_size > MAX_UNPACKED {
+            return None;
+        }
+        Some((at, n))
+    })
+}
+
 fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
     let u32_at = |o: usize| {
         file.get(o..o + 4)
